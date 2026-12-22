@@ -1,0 +1,159 @@
+<div align="center">
+
+# herdr-box
+
+**Run a team of coding agents from a single project directory on Linux.**
+
+[Install](#install) · [First session](#first-session) · [Commands](#commands) · [Networking](#networking) · [Clipboard](#clipboard) · [Tests](#tests)
+
+</div>
+
+Start [Herdr](https://github.com/herdrdev/herdr) with Codex and OpenCode in a rootless Podman container. The folder you launch from becomes `/workspace`. Each project gets its own Herdr server and terminal layout. A host-side gateway routes runtime traffic through your proxy.
+
+```text
+Linux host                                   Rootless container
+                                             ┌──────────────────────────────┐
+Current directory ──────────────────────────▶│ /workspace                   │
+Dedicated profile ──────────────────────────▶│ /home/node/.config           │
+Project-specific state ─────────────────────▶│ /home/node/.config/herdr     │
+                                             │                              │
+                                             │ Herdr ─┬─ Codex              │
+                                             │        └─ OpenCode           │
+Upstream proxy ◀──── sing-box ◀──── TUN ─────┤ TCP, UDP and DNS             │
+                                             └──────────────────────────────┘
+```
+
+## Install
+
+On a Linux machine with [the prerequisites below](#prerequisites), run this as your regular user. No Git checkout is needed.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/iskrantxusa/herdr-box/main/install.sh | sh && export PATH="$HOME/.local/bin:$PATH"
+```
+
+[Review the bootstrap script](install.sh) and [Python installer](install.py) before running them. The command downloads the current `main` archive, installs the launcher and clipboard helper in `~/.local/bin`, and puts that directory on the current shell’s search path. To keep it there, add the `export` command to your shell profile.
+
+The installer reuses a compatible sing-box 1.14.x with gVisor or downloads sing-box 1.14.8 and verifies its SHA-256 checksum. Automatic gateway downloads support x86-64 and ARM64. Run the same command to update. Existing configuration is preserved. From a local checkout, run `./install.py`.
+
+### Prerequisites
+
+- Linux with rootless Podman, subordinate UID/GID ranges, a user runtime directory and access to `/dev/net/tun`.
+- Python 3.11+ at `/usr/bin/python3`, curl, tar, iproute2 and util-linux.
+- For the default interactive X11 clipboard, install tmux, xclip and python3-xlib. Set `clipboard = "off"` to skip this integration.
+- A running proxy. The default is SOCKS5 at `127.0.0.1:3128` on the host.
+
+<details>
+<summary>Debian 12 / Ubuntu 24.04 package example</summary>
+
+```sh
+sudo apt install podman uidmap python3 curl tar iproute2 util-linux tmux xclip python3-xlib
+podman unshare id
+```
+
+Run the installer as your own user. The installer does not change system packages, kernel settings or account mappings.
+
+</details>
+
+## First session
+
+Start your proxy or edit `~/.config/herdr-box/config.toml` to point to a different one. Then choose a project.
+
+```sh
+cd ~/projects/my-app
+herdr-box
+```
+
+The first launch builds the image. Open a shell pane in Herdr and run `codex` or `opencode`. Use the agent’s supported device sign-in or API key flow inside the container. Run `pwd` to see `/workspace` and `ls -a` to check the project contents.
+
+> [!IMPORTANT]
+> Agents can edit the project **on the host** and read everything in the mounted profile, including credentials, history and existing Unix sockets. Give each trust boundary its own profile. Keep the launcher, configuration and private keys outside both mounted directories.
+
+## Commands
+
+Use a second host terminal for session management. Save agent work before stopping or restarting.
+
+| Command | Effect |
+| --- | --- |
+| `herdr-box` or `herdr-box run` | Start in the current directory |
+| `herdr-box --config ~/.config/herdr-box/work.toml` | Start with another configuration |
+| `herdr-box list` | Show projects, profiles, containers and control status |
+| `herdr-box restart` | Reload the original config and recreate the container in its terminal |
+| `herdr-box stop` | Ask the current project’s Herdr server to shut down |
+| `herdr-box restart --all` | Restart all managed sessions for this user |
+| `herdr-box stop --all` | Stop all managed sessions for this user |
+| `herdr-box build` | Rebuild the image from the configured recipes |
+
+Without `--all`, the current directory and selected profile identify the session. Pass the same `--config` if you use a custom profile. A second launch of the same pair is blocked. Different projects can run concurrently.
+
+The launcher waits up to 10 seconds for a graceful shutdown. A timeout is reported without forcing the container down. A restart acknowledgment means the replacement container was created. Check its terminal for application startup errors. Sessions launched before management support need one manual restart.
+
+## Configuration
+
+The installer creates `$XDG_CONFIG_HOME/herdr-box/config.toml` (default `~/.config/herdr-box/config.toml`) with mode `0600`. See the [complete configuration](config.example.toml) for the image recipes. Edit the top-level settings **above** `[install]`.
+
+```toml
+profile = "~/.local/share/herdr-box/profile"
+proxy = "socks5://127.0.0.1:3128"
+direct_allow = []
+clipboard = "manual"
+command = ["herdr"]
+```
+
+Add tools under `[install]`, for example `jq = "apt-get update && apt-get install -y jq"`. Recipes run in declaration order. Changing them selects a new image. Pin package versions in the recipes if you need repeatable builds.
+
+### What persists
+
+| Data | Host location |
+| --- | --- |
+| Project edits | The directory where you launched herdr-box |
+| Agent credentials, settings and history | The configured `profile`, shared across projects that select it |
+| Herdr layout, config and server sockets | `~/.local/state/herdr-box/projects/<id>/herdr` (respects `XDG_STATE_HOME`) |
+
+The project ID uses the resolved project and profile paths. On first launch, only `herdr/config.toml` is copied from the shared profile into the project’s Herdr state. Closing the terminal removes the container. Files outside persistent mounts are disposable.
+
+## Networking
+
+The runtime container starts with `--network=none`. The host runs sing-box and places a TUN interface in the container’s network namespace. Agents use ordinary sockets and local DNS. The launcher removes standard proxy environment variables. A generated resolver file is mounted read-only.
+
+| Proxy | Runtime traffic |
+| --- | --- |
+| `socks5://host:port` | TCP and UDP when the proxy supports UDP ASSOCIATE |
+| `http://host:port` or `https://host:port` | TCP via CONNECT. Ordinary proxied UDP is blocked |
+
+External DNS uses DNS over HTTPS through the proxy. The host resolves the proxy hostname and explicit direct domain exceptions. Private, special-use and locally connected subnets are blocked by default. Restart after changing networks or VPNs.
+
+To allow specific direct destinations, edit the existing setting. Each exception permits TCP and UDP for one exact address and port.
+
+```toml
+direct_allow = ["git.internal.example:22", "192.168.10.8:443", "[fd00::8]:443"]
+```
+
+> [!WARNING]
+> A loopback exception exposes that **host port** to the agents. Direct exceptions can still work when the proxy is down. Image builds and installer downloads use host or build networking outside the runtime proxy policy. Only use trusted recipes, Podman defaults and OCI hooks.
+
+## Clipboard
+
+Interactive X11 sessions use a separate Xvfb display inside the container. Text and PNG transfers are limited to 16 MiB. Without a terminal or `DISPLAY`, the bridge is disabled.
+
+| Mode | Behavior |
+| --- | --- |
+| `manual` (default) | Select text in Herdr, then press **Alt+C** to copy to the host. **Alt+V** pastes into the active pane. **Super+C/V** also work on supported terminals. |
+| `shared` | Synchronize in both directions, starting with the host clipboard. Sync alone does not type into a pane. |
+| `off` | Disable the bridge and its shortcuts |
+
+PNG paste sends **Ctrl+V** to the application, which must support image paste. If the desktop intercepts Super, use Alt.
+
+> [!CAUTION]
+> In shared mode, every agent can read and replace your host clipboard, including passwords and API keys you copy.
+
+## Tests
+
+Run from a checkout. Integration tests need a working rootless Podman setup and sing-box on `PATH`. The clipboard test also requires Xvfb on the host and uses a separate display.
+
+```sh
+python3 -B -m unittest discover -s tests
+unshare -Urn python3 tests/gateway.py "$(command -v sing-box)"
+python3 tests/podman.py
+python3 tests/clipboard.py
+python3 tests/control.py
+```

@@ -1,0 +1,63 @@
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+installer = runpy.run_path(str(ROOT / "install.py"))
+
+
+class InstallerTest(unittest.TestCase):
+    def test_existing_gateway_and_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = Path(tmp) / "bin"
+            bindir.mkdir()
+            binary = bindir / "sing-box"
+            binary.write_text("#!/bin/sh\necho 'sing-box version 1.14.9'\necho 'Tags: with_gvisor'\n")
+            binary.chmod(0o755)
+            config = Path(tmp) / "config/herdr-box/config.toml"
+            installer["install"](bindir, config)
+            self.assertEqual(config.read_bytes(), (ROOT / "config.example.toml").read_bytes())
+            self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+            config.write_text("# private settings\n")
+            installer["install"](bindir, config)
+            self.assertEqual(config.read_text(), "# private settings\n")
+            self.assertEqual((bindir / "herdr-box").read_bytes(), (ROOT / "herdr-box").read_bytes())
+            self.assertTrue(os.access(bindir / "herdr-box", os.X_OK))
+
+    def test_shell_bootstrap_without_git(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            archive = home / "source.tar.gz"
+            with tarfile.open(archive, "w:gz") as bundle:
+                for name in ("herdr-box", "herdr-clipboard", "config.example.toml", "install.py"):
+                    bundle.add(ROOT / name, "herdr-box-main/" + name)
+            curl = home / "curl"
+            curl.write_text('#!/bin/sh\nfor dest do :; done\ncp "$HOME/source.tar.gz" "$dest"\n')
+            curl.chmod(0o755)
+            gateway = home / "sing-box"
+            gateway.write_text("#!/bin/sh\necho 'sing-box version 1.14.8'\necho 'Tags: with_gvisor'\n")
+            gateway.chmod(0o755)
+            env = dict(os.environ, HOME=tmp, XDG_CONFIG_HOME=str(home / ".config"),
+                       PATH=tmp + os.pathsep + os.environ["PATH"])
+            subprocess.run(["sh"], input=(ROOT / "install.sh").read_bytes(),
+                           cwd=tmp, env=env, check=True)
+            for name in ("herdr-box", "herdr-clipboard"):
+                binary = home / ".local/bin" / name
+                self.assertEqual(binary.read_bytes(), (ROOT / name).read_bytes())
+                self.assertTrue(os.access(binary, os.X_OK))
+            self.assertEqual((home / ".config/herdr-box/config.toml").read_bytes(),
+                             (ROOT / "config.example.toml").read_bytes())
+
+    def test_corrupt_download_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            (stage / "release.tar.gz").write_bytes(b"bad download")
+            with patch("platform.machine", return_value="x86_64"), patch("subprocess.run"):
+                with self.assertRaisesRegex(ValueError, "SHA-256"):
+                    installer["download_gateway"](stage)
+            self.assertFalse((stage / "sing-box").exists())

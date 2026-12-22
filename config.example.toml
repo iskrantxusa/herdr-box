@@ -1,0 +1,21 @@
+profile = "~/.local/share/herdr-box/profile"
+proxy = "socks5://127.0.0.1:3128"
+direct_allow = [] # Example: ["git.intra:22", "192.168.10.8:443", "[fd00::8]:443"]
+clipboard = "manual" # manual, shared or off
+command = ["herdr"]
+
+# Commands run in the build container in declaration order.
+[install]
+herdr = '''
+arch=$(uname -m)
+case "$arch" in
+  x86_64) sha=14d9e8bc8b4a9e0118d77c32266f76d461f09b40342eb23752960bd89f59929d ;;
+  aarch64) sha=17d7536f2da50859523680ef279dffcac8e4a235f4e46fe8da6c2ec44141897c ;;
+  *) echo "Unsupported Herdr architecture: $arch" >&2; exit 1 ;;
+esac
+curl -fLSs --retry 3 "https://github.com/herdrdev/herdr/releases/download/v0.9.5/herdr-linux-$arch" -o /usr/local/bin/herdr
+echo "$sha  /usr/local/bin/herdr" | sha256sum -c -
+chmod 0755 /usr/local/bin/herdr
+'''
+codex = "npm install -g @openai/codex"
+opencode = "npm install -g opencode-ai"

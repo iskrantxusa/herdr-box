@@ -1,0 +1,13 @@
+# Local credentials and decrypted maintainer notes
+/[Aa][Gg][Ee][Nn][Tt]*.[mM][dD]
+*.key
+*.pem
+.env
+.env.*
+/config.toml
+/profile/
+/.codex/
+/.agents/
+/.aws/
+__pycache__/
+*.py[cod]

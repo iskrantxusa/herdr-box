@@ -1,0 +1,271 @@
+#!/usr/bin/python3 -I
+"""Host-side X11 clipboard bridge. The guest has its own Xvfb display."""
+import hashlib
+import os
+from pathlib import Path
+import select
+import selectors
+import shutil
+import signal
+import subprocess as sp
+import sys
+import time
+
+PODMAN = ["podman", "--remote=false", "exec"]
+LIMIT = 16 * 1024 * 1024
+MIMES = ("image/png", "UTF8_STRING", "text/plain;charset=utf-8", "text/plain")
+
+# A private tmux server handles terminal key decoding, paste boundaries and resize.
+# Container output cannot request host clipboard access through its OSC 52 handler.
+TMUX_CONFIG = r'''
+set -g status off
+set -g prefix None
+set -g exit-unattached on
+set -s set-clipboard off
+set -g allow-passthrough off
+set -g default-shell /bin/sh
+set -s extended-keys on
+set -s escape-time 30
+unbind -a -T root
+set -s user-keys[0] "\e[99;9u"
+set -s user-keys[1] "\e[118;9u"
+set -s user-keys[2] "\e[27;9;99~"
+set -s user-keys[3] "\e[27;9;118~"
+'''
+BINDINGS = {"copy": ("M-c", "User0", "User2"), "paste": ("M-v", "User1", "User3")}
+VTE_FOCUS = r'''
+set -s focus-events on
+set-hook -g client-focus-in { run-shell 'printf 1 > "$HERDR_CLIP_FOCUS"' }
+set-hook -g client-focus-out { run-shell 'printf 0 > "$HERDR_CLIP_FOCUS"' }
+'''
+
+# One byte per selection change, including updates from an existing X11 owner.
+WATCH = """
+from Xlib import display
+import os
+d = display.Display()
+d.xfixes_query_version()
+d.xfixes_select_selection_input(d.screen().root, d.intern_atom('CLIPBOARD'), 7)
+d.sync()
+os.write(1, b'R')
+while True:
+    event = d.next_event()
+    if hasattr(event, 'selection'):
+        os.write(1, b'C')
+"""
+
+
+def read_target(prefix, target, limit):
+    cmd = [*prefix, "xclip", "-selection", "clipboard", "-out", "-target", target]
+    with sp.Popen(cmd, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL) as reader:
+        try:
+            # Bound data before it enters the host Python process.
+            data = sp.check_output(["head", "-c", str(limit + 1)], stdin=reader.stdout, timeout=5)
+            reader.stdout.close()
+            if len(data) > limit:
+                raise ValueError("Размер данных в буфере превышает допустимый")
+            if reader.wait(timeout=2) == 0:
+                return data
+        finally:
+            if reader.poll() is None:
+                reader.kill()
+
+
+def read_clip(prefix):
+    targets = (read_target(prefix, "TARGETS", 65536) or b"").splitlines()
+    for mime in MIMES:
+        if mime.encode() in targets:
+            data = read_target(prefix, mime, LIMIT)
+            if data is not None:
+                return mime, data
+    return None
+
+
+def write_clip(prefix, clip):
+    mime, data = clip
+    # xclip forks a selection owner. Close its inherited Podman output streams.
+    sp.run([*prefix, "sh", "-ec",
+            'exec xclip -silent -in -selection clipboard -target "$1" >/dev/null 2>&1',
+            "xclip", mime], input=data, timeout=8, check=True)
+
+
+def shortcut(action, name, tmux):
+    guest = [*PODMAN, "-i", name]
+    clip = read_clip(guest if action == "copy" else [])
+    if clip is None:
+        raise ValueError("В исходном буфере нет текста или PNG")
+    write_clip([] if action == "copy" else guest, clip)
+    if action == "paste":
+        mime, data = clip
+        if mime == "image/png":
+            sp.run([*tmux, "send-keys", "C-v"], check=True)
+        else:
+            sp.run([*tmux, "load-buffer", "-b", "herdr-paste", "-"], input=data, check=True)
+            sp.run([*tmux, "paste-buffer", "-p", "-r", "-d", "-b", "herdr-paste"], check=True)
+
+
+def terminal_window(d):
+    from Xlib import Xatom, error
+    owner = d.intern_atom("_NET_WM_PID")
+    target = d.get_input_focus().focus
+    try:
+        while hasattr(target, "id") and target != d.screen().root:
+            prop = target.get_full_property(owner, Xatom.CARDINAL)
+            if prop is not None and len(prop.value) == 1:
+                pid = os.getppid()
+                while pid > 1:
+                    if pid == prop.value[0]:
+                        return target
+                    status = Path(f"/proc/{pid}/status").read_text()
+                    pid = int(status.split("PPid:")[1].split()[0])
+                break
+            target = target.query_tree().parent
+    except (OSError, error.BadWindow):
+        pass
+    return None
+
+
+def vte_keys():
+    # VTE strips Super. Grab only these two keys on the focused terminal window.
+    from Xlib import X, display, error
+    d = display.Display()
+    keys = {d.keysym_to_keycode(ord(k)): action for k, action in (("c", "copy"), ("v", "paste"))}
+    keys.pop(0, None)  # X.AnyKey
+    window = None
+    while True:
+        ready, _, _ = select.select([0, d], [], [])
+        if 0 in ready:
+            changes = os.read(0, 4096)
+            if not changes:
+                return
+            if window:
+                window.ungrab_key(X.AnyKey, X.AnyModifier, onerror=error.CatchError())
+            window = terminal_window(d) if changes.endswith(b"1") else None
+            if window:
+                for code in keys:
+                    for lock in (0, X.LockMask, X.Mod2Mask, X.LockMask | X.Mod2Mask):
+                        window.grab_key(code, X.Mod4Mask | lock, False, X.GrabModeAsync,
+                                        X.GrabModeAsync, onerror=error.CatchError())
+            d.flush()
+        while d.pending_events():
+            event = d.next_event()
+            if window and event.type == X.KeyPress and event.detail in keys:
+                sp.run([os.environ["HERDR_CLIP_HELPER"], keys[event.detail]])
+
+
+def mirror(name):
+    sides = ([], [*PODMAN, "-i", name])
+    watchers = []
+    last = [None, None]
+    def transfer(side):
+        clip = read_clip(sides[side])
+        if clip is None:
+            last[side] = None
+            return
+        fingerprint = (clip[0], hashlib.sha256(clip[1]).digest())
+        last[side] = fingerprint
+        if last[1 - side] != fingerprint:
+            write_clip(sides[1 - side], clip)
+            last[1 - side] = fingerprint
+
+    try:
+        with selectors.DefaultSelector() as events:
+            for i, prefix in enumerate(sides):
+                proc = sp.Popen([*prefix, "/usr/bin/python3", "-Ic", WATCH],
+                                stdin=sp.DEVNULL, stdout=sp.PIPE)
+                watchers.append(proc)
+                events.register(proc.stdout, selectors.EVENT_READ, i)
+            ready = set()
+            while True:
+                for key, _ in events.select():
+                    changes = os.read(key.fd, 4096)
+                    if not changes:
+                        raise RuntimeError("Наблюдатель буфера X11 завершился")
+                    if b"R" in changes:
+                        ready.add(key.data)
+                        if len(ready) == 2:
+                            transfer(0)
+                    if b"C" in changes and len(ready) == 2:
+                        try:
+                            transfer(key.data)
+                        except (ValueError, sp.SubprocessError) as err:
+                            print(f"herdr-box: {err}", file=sys.stderr)
+    finally:
+        for proc in watchers:
+            proc.terminate()
+            proc.wait()
+
+
+def session(directory, name, mode, command):
+    for program in ("tmux", "xclip"):
+        if not shutil.which(program):
+            raise ValueError(f"Для буфера X11 требуется {program}")
+    vte = bool(os.environ.get("VTE_VERSION")) and "TMUX" not in os.environ
+    if mode == "shared" or vte:
+        try:
+            from Xlib import display
+        except ImportError:
+            raise ValueError("Для буфера X11 требуется python3-xlib") from None
+        display.Display().close()
+    sp.run([*PODMAN, "-d", name, "Xvfb", ":77", "-nolisten", "tcp", "-noreset",
+            "-screen", "0", "640x480x24"], check=True, stdout=sp.DEVNULL)
+    for _ in range(40):
+        if sp.run([*PODMAN, name, "python3", "-Ic", "from Xlib.display import Display; Display().close()"],
+                  stderr=sp.DEVNULL).returncode == 0:
+            break
+        time.sleep(.05)
+    else:
+        raise RuntimeError("Xvfb контейнера не запустился")
+
+    helper = str(Path(__file__).resolve())
+    socket = str(directory / "tmux.sock")
+    tmux = ["tmux", "-S", socket]
+    env = dict(os.environ, HERDR_CLIP_HELPER=helper, HERDR_CLIP_NAME=name,
+               HERDR_CLIP_SOCKET=socket, HERDR_CLIP_STATUS=str(directory / "status"))
+    env.pop("TMUX", None)
+    bindings = [f"""bind -n {key} run-shell 'exec "$HERDR_CLIP_HELPER" {action}'"""
+                for action, keys in BINDINGS.items() for key in keys]
+    conf = directory / "tmux.conf"
+    conf.write_text(TMUX_CONFIG + (VTE_FOCUS if vte else "") + "\n".join(bindings) + "\n")
+    workers = []
+    focus = None
+    try:
+        if vte:
+            env["HERDR_CLIP_FOCUS"] = str(directory / "focus")
+            os.mkfifo(env["HERDR_CLIP_FOCUS"], 0o600)
+            focus = os.open(env["HERDR_CLIP_FOCUS"], os.O_RDWR | os.O_NONBLOCK)
+            with open(env["HERDR_CLIP_FOCUS"], "rb") as reader:
+                workers.append(sp.Popen([helper, "vte"], stdin=reader, env=env))
+        if mode == "shared":
+            workers.append(sp.Popen([helper, "mirror"], env=env))
+        rc = sp.run([*tmux, "-f", str(conf), "new-session", "--", "/bin/sh", "-c",
+                     '"$@"; rc=$?; echo "$rc" > "$HERDR_CLIP_STATUS"; exit "$rc"',
+                     "herdr-box", *command], env=env).returncode
+        status = directory / "status"
+        return int(status.read_text()) if status.exists() else rc
+    finally:
+        sp.run([*tmux, "kill-server"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        if focus is not None:
+            os.close(focus)
+        for worker in workers:
+            worker.terminate()
+            worker.wait()
+
+
+if __name__ == "__main__":
+    action = sys.argv[1]
+    name = os.environ["HERDR_CLIP_NAME"]
+    tmux = ["tmux", "-S", os.environ["HERDR_CLIP_SOCKET"]]
+    try:
+        if action == "vte":
+            vte_keys()
+        elif action == "mirror":
+            def stop(*_):
+                raise SystemExit(0)
+            signal.signal(signal.SIGTERM, stop)
+            mirror(name)
+        elif action in BINDINGS:
+            shortcut(action, name, tmux)
+    except (OSError, RuntimeError, ValueError, sp.SubprocessError) as err:
+        sp.run([*tmux, "display-message", f"herdr-box: {err}"], stderr=sp.DEVNULL)
+        sys.exit(1)

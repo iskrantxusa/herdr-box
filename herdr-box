@@ -1,0 +1,462 @@
+#!/usr/bin/python3 -I
+"""Run a Herdr session in a local rootless Podman container."""
+import argparse
+import csv
+import fcntl
+import hashlib
+import io
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import shutil
+import signal
+import socket
+import stat
+import threading
+import subprocess as sp
+import sys
+import tempfile
+import time
+import tomllib
+import uuid
+from urllib.parse import unquote, urlsplit
+
+PODMAN = ["podman", "--remote=false"]
+HOME = "/home/node"
+DNS = "172.30.255.2"
+BASE = """FROM docker.io/library/node:24-bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends git openssh-client ripgrep && rm -rf /var/lib/apt/lists/*
+"""
+SPECIAL = ["0.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+           "192.0.0.0/24", "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4",
+           "::/96", "::ffff:0:0/96", "64:ff9b::/96", "64:ff9b:1::/48",
+           "2002::/16", "2001::/32", "fe80::/10", "ff00::/8"]
+
+
+def strings(value, label):
+    if not isinstance(value, list) or not all(isinstance(s, str) and s for s in value):
+        raise ValueError(f"{label}: ожидается список строк")
+    return value
+
+
+def proxy_outbound(url):
+    try:
+        p = urlsplit(url)
+        if p.scheme not in ("socks5", "http", "https") or not p.hostname or not p.port:
+            raise ValueError()
+        if p.path not in ("", "/") or p.query or p.fragment:
+            raise ValueError()
+        result = dict(tag="proxy", type="socks" if p.scheme == "socks5" else "http",
+                      server=p.hostname, server_port=p.port, domain_resolver="host")
+        if p.scheme == "https":
+            result["tls"] = {"enabled": True}
+        if p.username is not None:
+            result.update(username=unquote(p.username), password=unquote(p.password or ""))
+        return result
+    except (AttributeError, TypeError, ValueError):
+        raise ValueError("proxy: ожидается URL socks5/http/https с адресом и портом") from None
+
+
+def gateway(config, netns, subnets):
+    upstream = proxy_outbound(config["proxy"])
+    rules = []
+    domains = []
+    listeners = []
+    for entry in strings(config.get("direct_allow", []), "direct_allow"):
+        match = re.fullmatch(r"(?:\[([0-9a-fA-F:]+)\]|([\w.-]+)):(\d+)", entry, re.ASCII)
+        if not match or not 1 <= int(match[3]) <= 65535:
+            raise ValueError(f"direct_allow: неверный адрес {entry!r}")
+        host = (match[1] or match[2]).lower().rstrip(".")
+        try:
+            address = ipaddress.ip_address(host)
+            target = {"ip_cidr": [str(address)]}
+            if address.is_loopback:
+                tag = f"loopback-{address}-{match[3]}"
+                listener = dict(type="direct", tag=tag, listen=str(address), listen_port=int(match[3]),
+                                netns=netns, override_address=str(address), override_port=int(match[3]))
+                if listener not in listeners:
+                    listeners.append(listener)
+                    rules.append(dict(inbound=tag, action="route", outbound="allowed"))
+                continue
+        except ValueError:
+            if match[1] or re.fullmatch(r"[\d.]+", host) or not all(
+                re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                for label in host.split(".")
+            ):
+                raise ValueError(f"direct_allow: неверное имя {host!r}") from None
+            domains.append(host)
+            target = {"domain": [host]}
+        rules.append(dict(**target, port=int(match[3]), network=["tcp", "udp"],
+                          action="route", outbound="allowed"))
+    rules.append(dict(port=53, action="hijack-dns"))
+    dns_rules = []
+    if domains:
+        dns_rules.append(dict(domain=domains, query_type=["A", "AAAA"], action="route", server="names"))
+        dns_rules.append(dict(domain=domains, action="route", server="host"))
+        # Resolve unmatched ports remotely before applying private-address policy.
+        rules.append(dict(domain=domains, action="resolve", server="remote"))
+    rules.extend([dict(ip_is_private=True, action="reject"),
+                  dict(ip_cidr=sorted(set(SPECIAL + subnets)), action="reject"),
+                  dict(network="icmp", action="reject")])
+    if upstream["type"] == "http":
+        rules.append(dict(network="udp", action="reject"))
+    return {
+        "log": {"level": "warn"},
+        "inbounds": [dict(type="tun", interface_name="herdr0", netns=netns,
+                          address=["172.30.255.1/30", "fd7a:dcba::1/126"],
+                          stack="gvisor", auto_route=True, dns_mode="disabled"), *listeners],
+        "outbounds": [upstream, dict(type="direct", tag="allowed", domain_resolver="host")],
+        "route": dict(rules=rules, final="proxy"),
+        "dns": dict(servers=[dict(type="https", tag="remote", server="1.1.1.1", detour="proxy"),
+                             dict(type="local", tag="host"),
+                             dict(type="fakeip", tag="names", inet4_range="198.18.0.0/15",
+                                  inet6_range="2001:2::/48")],
+                    rules=dns_rules, final="remote"),
+    }
+
+
+def containerfile(config):
+    recipes = config["install"]
+    if not isinstance(recipes, dict) or not all(isinstance(s, str) and s.strip() for s in recipes.values()):
+        raise ValueError("install: ожидается таблица команд")
+    # JSON exec-form keeps multi-line shell recipes inside a single RUN.
+    steps = "".join("RUN " + json.dumps(["/bin/sh", "-ec", s]) + "\n" for s in recipes.values())
+    return (BASE + steps
+            + "RUN apt-get update && apt-get install -y --no-install-recommends xvfb xclip python3-xlib"
+              " && rm -rf /var/lib/apt/lists/*\n")
+
+
+def image(config, directory, rebuild):
+    contents = containerfile(config)
+    tag = "localhost/herdr-box:" + hashlib.sha256(contents.encode()).hexdigest()[:24]
+    exists = sp.run([*PODMAN, "image", "exists", tag]).returncode
+    if exists not in (0, 1):
+        raise RuntimeError("Podman не смог проверить локальный образ")
+    if rebuild or exists == 1:
+        context = directory / "build"
+        context.mkdir()
+        (context / "Containerfile").write_text(contents)
+        sp.run([*PODMAN, "build", "--http-proxy=false", "-t", tag, str(context)], check=True)
+    return tag
+
+
+def mount(path, destination):
+    line = io.StringIO()
+    csv.writer(line).writerow(["type=bind", f"src={path}", f"dst={destination}", "bind-nonrecursive"])
+    return line.getvalue().rstrip("\r\n")
+
+
+def local_subnets():
+    interfaces = json.loads(sp.check_output(["ip", "-j", "address", "show"]))
+    return [str(ipaddress.ip_interface(f"{a['local']}/{a['prefixlen']}").network)
+            for iface in interfaces for a in iface["addr_info"]]
+
+
+def project_state(project, profile):
+    root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    projects = (root / "herdr-box/projects").resolve()
+    for path in (project, profile):
+        if projects.is_relative_to(path) or path.is_relative_to(projects):
+            raise ValueError("Состояние Herdr должно быть вне проекта и профиля")
+    key = hashlib.sha256(os.fsencode(project) + b"\0" + os.fsencode(profile)).hexdigest()
+    state = projects / key
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return state
+
+
+def init_herdr(state, profile):
+    directory = state / "herdr"
+    source = profile / "herdr"
+    source.mkdir(mode=0o700, exist_ok=True)
+    # Both path components are writable by agents in the shared profile.
+    parent = os.open(source, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if directory.is_dir():
+            return directory
+        with tempfile.TemporaryDirectory(dir=state) as tmp:
+            seed = Path(tmp) / "herdr"
+            seed.mkdir(mode=0o700)
+            try:
+                fd = os.open("config.toml", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            except FileNotFoundError:
+                pass
+            else:
+                with os.fdopen(fd, "rb") as src:
+                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                        raise ValueError("Ожидался обычный файл herdr/config.toml")
+                    with (seed / "config.toml").open("xb") as dst:
+                        shutil.copyfileobj(src, dst)
+            seed.rename(directory)
+    finally:
+        os.close(parent)
+    return directory
+
+
+def running(runtime):
+    names = sp.check_output([*PODMAN, "ps", "--filter", "name=herdr-box-", "--format",
+                             "{{.Names}}"], text=True).splitlines()
+    for name in names:
+        if not re.fullmatch(r"herdr-box-[0-9a-f]{32}", name):
+            continue
+        result = sp.run([*PODMAN, "inspect", "--type", "container", name], capture_output=True)
+        if result.returncode:
+            continue
+        mounts = {m["Destination"]: Path(m["Source"]) for m in json.loads(result.stdout)[0]["Mounts"]}
+        directory = mounts.get("/etc/resolv.conf", Path("/")).parent
+        if directory.parent == runtime and directory.name.startswith("herdr-box-"):
+            if "/workspace" in mounts and HOME + "/.config" in mounts:
+                yield name, mounts["/workspace"], mounts[HOME + "/.config"], directory / "control.sock"
+
+
+def manage(args, runtime):
+    target = None
+    if args.action != "list" and not args.all:
+        with args.config.open("rb") as f:
+            target = (Path.cwd().resolve(), Path(tomllib.load(f)["profile"]).expanduser().resolve())
+    found = failed = False
+    for name, project, profile, path in list(running(runtime)):
+        if target and target != (project, profile):
+            continue
+        found = True
+        print(f"{project}  {profile}  {name}  ", end="", flush=True)
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
+                client.settimeout(2)
+                client.connect(str(path))
+                client.sendall(f"{name} {args.action}".encode())
+                client.settimeout(90 if args.action == "restart" else 20)
+                message = client.recv(4096).decode()
+                print(message or "Лаунчер завершился без ответа")
+                failed |= not message.startswith("OK")
+        except (FileNotFoundError, ConnectionRefusedError):
+            print("Нет управления. Старую сессию перезапустите вручную")
+            failed |= args.action != "list"
+        except OSError as err:
+            print(err)
+            failed = True
+    if not found:
+        print("Нет активных сессий")
+    return int(failed or (target is not None and not found))
+
+
+def reply(client, message):
+    try:
+        client.sendall(message.encode())
+    except OSError:
+        pass
+    finally:
+        client.close()
+
+
+def control(listener, name, args, finished):
+    while not finished.is_set():
+        try:
+            client, _ = listener.accept()
+        except socket.timeout:
+            continue
+        try:
+            client.settimeout(2)
+            request = client.recv(128).decode()
+            if request == f"{name} list":
+                reply(client, "OK работает")
+                continue
+            if request not in (f"{name} stop", f"{name} restart"):
+                reply(client, "Неизвестная команда")
+                continue
+            restart = request.endswith(" restart")
+            if restart:
+                settings(args)
+            deadline = time.monotonic() + 10
+            sp.run([*PODMAN, "exec", name, "herdr", "server", "stop"], check=True,
+                   capture_output=True, timeout=10)
+            if not finished.wait(max(0, deadline - time.monotonic())):
+                reply(client, "Herdr не завершился за 10 секунд")
+                continue
+            args.pending = client
+            args.restart = restart
+            return
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, sp.SubprocessError) as err:
+            reply(client, f"Ошибка: {err}")
+
+
+def interactive(args, directory, name, clipboard, bridge, exec_cmd):
+    finished = threading.Event()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+        listener.bind(str(directory / "control.sock"))
+        listener.listen()
+        listener.settimeout(.2)
+        worker = threading.Thread(target=control, args=(listener, name, args, finished))
+        worker.start()
+        try:
+            if args.pending:
+                reply(args.pending, f"OK новый контейнер {name}")
+                args.pending = None
+            if bridge:
+                helper = Path(__file__).resolve().with_name("herdr-clipboard")
+                return runpy.run_path(str(helper))["session"](directory, name, clipboard, exec_cmd)
+            return sp.run(exec_cmd).returncode
+        finally:
+            finished.set()
+            worker.join()
+
+
+def session(args, directory, tag, project, profile, herdr, policy, command, clipboard):
+    bridge = clipboard != "off" and sys.stdin.isatty() and bool(os.environ.get("DISPLAY"))
+    name = "herdr-box-" + uuid.uuid4().hex
+    resolver = directory / "resolv.conf"
+    resolver.write_text(f"nameserver {DNS}\n")
+    resolver.chmod(0o644)
+    gw = None
+    try:
+        unset_proxy = [f"--unsetenv={key}" for name in ("http_proxy", "https_proxy", "all_proxy",
+                       "no_proxy", "ftp_proxy") for key in (name, name.upper())]
+        sp.run([*PODMAN, "run", "-d", "--name", name, "--pull=never", "--network=none",
+                "--userns=keep-id:uid=1000,gid=1000", "--user=1000:1000", "--pid=private",
+                "--ipc=private", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+                "--http-proxy=false", *unset_proxy, "--no-hosts", "--image-volume=ignore",
+                *(["-e", "DISPLAY=:77"] if bridge else []),
+                "--mount", mount(project, "/workspace"), "--mount", mount(profile, HOME + "/.config"),
+                "--mount", mount(herdr, HOME + "/.config/herdr"),
+                "--mount", mount(resolver, "/etc/resolv.conf") + ",ro",
+                "-w", "/workspace", "-e", "HOME=" + HOME, "-e", "CODEX_HOME=" + HOME + "/.config/codex",
+                "-e", "XDG_DATA_HOME=" + HOME + "/.config/data", "--entrypoint=/bin/sh",
+                tag, "-c", "trap 'exit 0' TERM; sleep infinity & wait"], check=True, stdout=sp.DEVNULL)
+        info = json.loads(sp.check_output([*PODMAN, "inspect", "--type", "container", name]))[0]
+        expected = {"/workspace": project, HOME + "/.config": profile,
+                    HOME + "/.config/herdr": herdr, "/etc/resolv.conf": resolver}
+        mounts = {m["Destination"]: Path(m["Source"]) for m in info["Mounts"]}
+        if mounts != expected:
+            raise RuntimeError("Набор монтирований отличается от проекта, профиля и служебного DNS")
+        pid = int(info["State"]["Pid"])
+        netns = f"/proc/{pid}/ns/net"
+        if pid <= 1 or sp.run([*PODMAN, "unshare", "test", netns, "-ef", "/proc/self/ns/net"]).returncode != 1:
+            raise RuntimeError("Ожидалось отдельное сетевое пространство Podman")
+        for inbound in policy["inbounds"]:
+            inbound["netns"] = netns
+        conf = directory / "gateway.json"
+        conf.write_text(json.dumps(policy))
+        gw = sp.Popen([*PODMAN, "unshare", "sing-box", "run", "-c", str(conf)], start_new_session=True)
+        for _ in range(100):
+            if gw.poll() is not None:
+                raise RuntimeError("sing-box завершился до запуска Herdr")
+            probe = sp.run([*PODMAN, "unshare", "nsenter", "--net=" + netns, "ip", "route",
+                            "get", "1.1.1.1"], capture_output=True)
+            if probe.returncode == 0 and b"dev herdr0 " in probe.stdout:
+                break
+            time.sleep(.1)
+        else:
+            raise RuntimeError("Маршрут через herdr0 не готов")
+        tty = ["-it"] if sys.stdin.isatty() else ["-i"]
+        launch = '''mkdir -p -m 700 -- "$CODEX_HOME" "$XDG_DATA_HOME"
+if command -v opencode >/dev/null; then
+    mkdir -p -m 700 -- "${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
+fi
+exec "$@"'''
+        exec_cmd = [*PODMAN, "exec", *tty, name, "/bin/sh", "-ec", launch, "herdr-box", *command]
+        return interactive(args, directory, name, clipboard, bridge, exec_cmd)
+    finally:
+        try:
+            if gw is not None and gw.poll() is None:
+                os.killpg(gw.pid, signal.SIGTERM)
+                try:
+                    gw.wait(timeout=4)
+                except sp.TimeoutExpired:
+                    os.killpg(gw.pid, signal.SIGKILL)
+                    gw.wait()
+        finally:
+            sp.run([*PODMAN, "rm", "--force", "--ignore", name], check=True, stdout=sp.DEVNULL)
+
+
+def main():
+    # The installer can put sing-box next to the launcher before PATH is updated.
+    bindir = Path.home() / ".local/bin"
+    if Path(__file__).resolve().parent == bindir.resolve() and (bindir / "sing-box").is_file():
+        os.environ["PATH"] = str(bindir) + os.pathsep + os.environ.get("PATH", os.defpath)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=Path(os.environ.get(
+        "XDG_CONFIG_HOME", Path.home() / ".config")) / "herdr-box/config.toml")
+    parser.add_argument("action", choices=["run", "build", "list", "stop", "restart"], default="run", nargs="?")
+    parser.add_argument("--all", action="store_true", help="все проекты для stop или restart")
+    args = parser.parse_args()
+    if args.all and args.action not in ("stop", "restart"):
+        parser.error("--all доступен для stop и restart")
+    if args.action in ("list", "stop", "restart"):
+        return manage(args, Path(os.environ["XDG_RUNTIME_DIR"]).resolve())
+    args.pending = None
+    try:
+        while True:
+            args.restart = False
+            rc = launch(args)
+            if not args.restart:
+                if args.pending:
+                    reply(args.pending, "OK остановлен")
+                return rc
+    finally:
+        if args.pending:
+            args.pending.close()
+
+
+def settings(args):
+    project = Path.cwd().resolve()
+    with args.config.open("rb") as f:
+        config = tomllib.load(f)
+    clipboard = config.get("clipboard", "manual")
+    if clipboard not in ("manual", "shared", "off"):
+        raise ValueError("clipboard: допустимы manual, shared и off")
+    command = strings(config.get("command", ["herdr"]), "command")
+    if not command:
+        raise ValueError("command: нужна команда запуска")
+    profile = Path(config["profile"]).expanduser()
+    if not profile.is_absolute():
+        raise ValueError("profile: нужен абсолютный путь или путь от ~")
+    profile = profile.resolve()
+    runtime = Path(os.environ["XDG_RUNTIME_DIR"]).resolve()
+    for path in (args.config.absolute(), args.config.resolve(), Path(__file__).resolve(), runtime):
+        if args.action == "run" and any(path.is_relative_to(root) for root in (project, profile)):
+            raise ValueError("Конфиг, установленный лаунчер и XDG_RUNTIME_DIR должны быть вне проекта и профиля")
+    if profile.is_relative_to(project) or project.is_relative_to(profile):
+        raise ValueError("Проект и профиль должны быть отдельными каталогами")
+    if os.getuid() == 0:
+        raise ValueError("Запускайте от обычного пользователя")
+    gateway(config, "", [])
+    for program in (["podman"] if args.action == "build" else ["podman", "sing-box", "ip", "nsenter"]):
+        if not shutil.which(program):
+            raise ValueError(f"Не найдена программа: {program}")
+    containerfile(config)
+    return project, profile, config, command, clipboard, runtime
+
+
+def launch(args):
+    project, profile, config, command, clipboard, runtime = settings(args)
+    with tempfile.TemporaryDirectory(prefix="herdr-box-", dir=runtime) as tmp:
+        directory = Path(tmp)
+        if args.action == "build":
+            print(image(config, directory, True))
+            return 0
+        if not os.access("/dev/net/tun", os.R_OK | os.W_OK):
+            raise RuntimeError("Нет доступа к /dev/net/tun")
+        policy = gateway(config, "", local_subnets())
+        profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+        state = project_state(project, profile)
+        with (state / "lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError(f"Herdr уже запущен для {project} с этим профилем") from None
+            herdr = init_herdr(state, profile)
+            tag = image(config, directory, False)
+            return session(args, directory, tag, project, profile, herdr, policy, command, clipboard)
+
+
+if __name__ == "__main__":
+    def interrupted(signum, frame):
+        raise SystemExit(128 + signum)
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, interrupted)
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, KeyError, RuntimeError, sp.CalledProcessError) as error:
+        sys.exit(f"herdr-box: {error}")
