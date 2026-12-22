@@ -32,7 +32,8 @@ class LauncherTest(unittest.TestCase):
             self.assertEqual(list((context / "build").iterdir()), [context / "build/Containerfile"])
             self.assertNotIn(DEFAULT["proxy"], recipe)
             self.assertLess(recipe.index("herdrdev/herdr"), recipe.index("@openai/codex"))
-            self.assertLess(recipe.index("@openai/codex"), recipe.index("opencode-ai"))
+            self.assertLess(recipe.index("@openai/codex"), recipe.index("@opencode/cli@2"))
+            self.assertNotIn("opencode-ai", recipe)
             run.return_value.returncode = 0
             self.assertEqual(tag, box["image"](dict(DEFAULT, proxy="http://host:80"), context, False))
             self.assertNotEqual(tag, box["image"](dict(DEFAULT, install={}), context, False))

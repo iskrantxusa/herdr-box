@@ -22,15 +22,21 @@ test -d "$CODEX_HOME"
 test -d "$XDG_DATA_HOME"
 herdr --version
 codex --version
-opencode --version
+opencode --version | grep -E '^(opencode )?v?2[.][0-9]+[.][0-9]+'
 dsh --version
 dsh headless --dump-config >/dev/null
 test -s "$DSH_HOME/profiles/headless/cordis.yml"
 pi --version
 herdr integration install opencode
 test -s "$HOME/.config/opencode/plugins/herdr-agent-state.js"
-herdr integration install pi
-test -s "$PI_CODING_AGENT_DIR/extensions/herdr-agent-state.ts"
+opencode session list --standalone --format json >/dev/null
+hook="$PI_CODING_AGENT_DIR/extensions/herdr-agent-state.ts"
+grep -q 'HERDR_INTEGRATION_ID=pi' "$hook"
+if test -f result; then
+    grep -q '^// local edit$' "$hook"
+else
+    echo '// local edit' >>"$hook"
+fi
 echo workspace >>result
 echo profile >>"$CODEX_HOME/probe"
 echo data >>"$XDG_DATA_HOME/probe"

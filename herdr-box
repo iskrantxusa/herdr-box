@@ -356,6 +356,10 @@ def session(args, directory, tag, project, profile, herdr, policy, command, clip
 if command -v opencode >/dev/null; then
     mkdir -p -m 700 -- "${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
 fi
+pi_hook="$PI_CODING_AGENT_DIR/extensions/herdr-agent-state.ts"
+if command -v pi >/dev/null && command -v herdr >/dev/null && [ ! -e "$pi_hook" ] && [ ! -L "$pi_hook" ]; then
+    herdr integration install pi >/dev/null || echo "herdr-box: Pi setup failed. Retry with herdr integration install pi" >&2
+fi
 exec "$@"'''
         exec_cmd = [*PODMAN, "exec", *tty, name, "/bin/sh", "-ec", launch, "herdr-box", *command]
         return interactive(args, directory, name, clipboard, bridge, exec_cmd)

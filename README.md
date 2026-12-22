@@ -8,7 +8,7 @@
 
 </div>
 
-Start [Herdr](https://github.com/herdrdev/herdr) with Codex, OpenCode, [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) and [Pi](https://pi.dev/) in a rootless Podman container. The folder you launch from becomes `/workspace`. Each project gets its own Herdr server and terminal layout. A host-side gateway routes runtime traffic through your proxy.
+Start [Herdr](https://github.com/herdrdev/herdr) with Codex, OpenCode 2, [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) and [Pi](https://pi.dev/) in a rootless Podman container. The folder you launch from becomes `/workspace`. Each project gets its own Herdr server and terminal layout. A host-side gateway routes runtime traffic through your proxy.
 
 ```text
 Linux host                                   Rootless container
@@ -70,11 +70,11 @@ The first launch builds the image. Open a shell pane in Herdr and run `pwd` to s
 | Agent | Run in a Herdr pane |
 | --- | --- |
 | Codex | `codex` |
-| OpenCode | `opencode` |
+| OpenCode 2 | `opencode` |
 | DeepSeek Harness (DSH) | `dsh headless "Summarize this project"` |
 | Pi | `pi` |
 
-For Pi status updates in Herdr, run `herdr integration install pi` before starting Pi. DSH runs as a standalone CLI. Use `dsh headless --help` for options. The launcher does not publish its web interface to the host.
+The launcher installs Herdr’s Pi extension when missing and preserves an existing copy. Run `herdr integration status` to check it. DSH runs as a standalone CLI. Use `dsh headless --help` for options. The launcher does not publish its web interface to the host.
 
 > [!IMPORTANT]
 > Agents can edit the project **on the host** and read everything in the mounted profile, including credentials, history and existing Unix sockets. Give each trust boundary its own profile. Keep the launcher, configuration and private keys outside both mounted directories.
@@ -113,7 +113,13 @@ command = ["herdr"]
 
 Add tools under `[install]`, for example `jq = "apt-get update && apt-get install -y jq"`. Recipes run in declaration order. Changing them selects a new image. Pin package versions in the recipes if you need repeatable builds.
 
-Upgrading an existing profile? Update the launcher, then copy the `dsh` and `pi` entries from [the example](config.example.toml) into your existing `[install]` section. Close the old launcher and run `herdr-box` again. DSH stores its settings in `<profile>/dsh` and Pi uses `<profile>/pi/agent`.
+### Upgrading an existing profile
+
+Close sessions using the profile and back up `<profile>/data/opencode` before the first OpenCode 2 launch. Version 2 can migrate the session database. Avoid running version 1 against the migrated database.
+
+Update the launcher and replace the old `opencode-ai` recipe under `[install]` with the `opencode` line from [the example](config.example.toml). The new package is `@opencode/cli@2`. Copy the `dsh` and `pi` lines if missing. Start `herdr-box` again and check `opencode --version` in a pane.
+
+DSH stores its settings in `<profile>/dsh` and Pi uses `<profile>/pi/agent`.
 
 ### What persists
 
