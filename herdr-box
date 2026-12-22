@@ -60,8 +60,39 @@ def proxy_outbound(url):
         raise ValueError("proxy: ожидается URL socks5/http/https с адресом и портом") from None
 
 
-def gateway(config, netns, subnets):
-    upstream = proxy_outbound(config["proxy"])
+def upstream_for(config, interfaces):
+    mode = config.get("network", "proxy")
+    if mode == "proxy":
+        return proxy_outbound(config["proxy"])
+    if mode != "tunnel":
+        raise ValueError("network: допустимы proxy и tunnel")
+    source = config.get("tunnel_ip")
+    try:
+        address = ipaddress.IPv4Address(source) if isinstance(source, str) else None
+    except ValueError:
+        address = None
+    if not address or address.is_loopback or address.is_unspecified or address.is_multicast:
+        raise ValueError("tunnel_ip: нужен локальный IPv4-адрес туннеля")
+    upstream = dict(type="direct", tag="tunnel", inet4_bind_address=source,
+                    domain_resolver=dict(server="remote", strategy="ipv4_only"))
+    # Image builds validate the config offline and never use this outbound.
+    if interfaces is not None:
+        devices = [i["ifname"] for i in interfaces if "UP" in i["flags"]
+                   and any(a.get("local") == source for a in i["addr_info"])]
+        if len(devices) != 1:
+            raise ValueError(f"tunnel_ip: ожидался один активный интерфейс с адресом {source}")
+        route = sp.run(["ip", "-j", "-4", "route", "get", "1.1.1.1", "from", source], capture_output=True)
+        if route.returncode or not any(r.get("dev") == devices[0] for r in json.loads(route.stdout)):
+            raise ValueError(f"Нет маршрута от {source} к DNS 1.1.1.1 через {devices[0]}")
+        # Source-based routing can fall back to the main table when the VPN drops.
+        upstream["bind_interface"] = devices[0]
+    return upstream
+
+
+def gateway(config, netns, interfaces):
+    upstream = upstream_for(config, interfaces)
+    subnets = [str(ipaddress.ip_interface(f"{a['local']}/{a['prefixlen']}").network)
+               for iface in interfaces or [] for a in iface["addr_info"]]
     rules = []
     domains = []
     listeners = []
@@ -103,14 +134,17 @@ def gateway(config, netns, subnets):
                   dict(network="icmp", action="reject")])
     if upstream["type"] == "http":
         rules.append(dict(network="udp", action="reject"))
+    if upstream["tag"] == "tunnel":
+        rules.append(dict(ip_version=6, action="reject"))
+        dns_rules.append(dict(query_type=["AAAA"], action="predefined", rcode="NOERROR"))
     return {
         "log": {"level": "warn"},
         "inbounds": [dict(type="tun", interface_name="herdr0", netns=netns,
                           address=["172.30.255.1/30", "fd7a:dcba::1/126"],
                           stack="gvisor", auto_route=True, dns_mode="disabled"), *listeners],
         "outbounds": [upstream, dict(type="direct", tag="allowed", domain_resolver="host")],
-        "route": dict(rules=rules, final="proxy"),
-        "dns": dict(servers=[dict(type="https", tag="remote", server="1.1.1.1", detour="proxy"),
+        "route": dict(rules=rules, final=upstream["tag"]),
+        "dns": dict(servers=[dict(type="https", tag="remote", server="1.1.1.1", detour=upstream["tag"]),
                              dict(type="local", tag="host"),
                              dict(type="fakeip", tag="names", inet4_range="198.18.0.0/15",
                                   inet6_range="2001:2::/48")],
@@ -147,12 +181,6 @@ def mount(path, destination):
     line = io.StringIO()
     csv.writer(line).writerow(["type=bind", f"src={path}", f"dst={destination}", "bind-nonrecursive"])
     return line.getvalue().rstrip("\r\n")
-
-
-def local_subnets():
-    interfaces = json.loads(sp.check_output(["ip", "-j", "address", "show"]))
-    return [str(ipaddress.ip_interface(f"{a['local']}/{a['prefixlen']}").network)
-            for iface in interfaces for a in iface["addr_info"]]
 
 
 def project_state(project, profile):
@@ -386,7 +414,10 @@ def main():
         "XDG_CONFIG_HOME", Path.home() / ".config")) / "herdr-box/config.toml")
     parser.add_argument("action", choices=["run", "build", "list", "stop", "restart"], default="run", nargs="?")
     parser.add_argument("--all", action="store_true", help="все проекты для stop или restart")
+    parser.add_argument("--network", choices=["proxy", "tunnel"], help="режим сети для run")
     args = parser.parse_args()
+    if args.network and args.action != "run":
+        parser.error("--network доступен только для run")
     if args.all and args.action not in ("stop", "restart"):
         parser.error("--all доступен для stop и restart")
     if args.action in ("list", "stop", "restart"):
@@ -409,6 +440,8 @@ def settings(args):
     project = Path.cwd().resolve()
     with args.config.open("rb") as f:
         config = tomllib.load(f)
+    if args.network:
+        config["network"] = args.network
     clipboard = config.get("clipboard", "manual")
     if clipboard not in ("manual", "shared", "off"):
         raise ValueError("clipboard: допустимы manual, shared и off")
@@ -427,16 +460,17 @@ def settings(args):
         raise ValueError("Проект и профиль должны быть отдельными каталогами")
     if os.getuid() == 0:
         raise ValueError("Запускайте от обычного пользователя")
-    gateway(config, "", [])
     for program in (["podman"] if args.action == "build" else ["podman", "sing-box", "ip", "nsenter"]):
         if not shutil.which(program):
             raise ValueError(f"Не найдена программа: {program}")
     containerfile(config)
-    return project, profile, config, command, clipboard, runtime
+    interfaces = json.loads(sp.check_output(["ip", "-j", "address", "show"])) if args.action == "run" else None
+    policy = gateway(config, "", interfaces)
+    return project, profile, config, command, clipboard, runtime, policy
 
 
 def launch(args):
-    project, profile, config, command, clipboard, runtime = settings(args)
+    project, profile, config, command, clipboard, runtime, policy = settings(args)
     with tempfile.TemporaryDirectory(prefix="herdr-box-", dir=runtime) as tmp:
         directory = Path(tmp)
         if args.action == "build":
@@ -444,7 +478,6 @@ def launch(args):
             return 0
         if not os.access("/dev/net/tun", os.R_OK | os.W_OK):
             raise RuntimeError("Нет доступа к /dev/net/tun")
-        policy = gateway(config, "", local_subnets())
         profile.mkdir(mode=0o700, parents=True, exist_ok=True)
         state = project_state(project, profile)
         with (state / "lock").open("a") as lock:

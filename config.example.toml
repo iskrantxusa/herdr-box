@@ -1,5 +1,7 @@
 profile = "~/.local/share/herdr-box/profile"
+network = "proxy" # proxy or tunnel
 proxy = "socks5://127.0.0.1:3128"
+# tunnel_ip = "10.8.0.2" # IPv4 address assigned to the host VPN interface
 direct_allow = [] # Example: ["git.intra:22", "192.168.10.8:443", "[fd00::8]:443"]
 clipboard = "manual" # manual, shared or off
 command = ["herdr"]

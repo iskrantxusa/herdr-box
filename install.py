@@ -88,6 +88,6 @@ if __name__ == "__main__":
     try:
         config_home = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
         install(Path.home() / ".local/bin", Path(config_home) / "herdr-box/config.toml")
-        print("Start your proxy, then run ~/.local/bin/herdr-box from a project directory.")
+        print("Start your proxy or tunnel, then run ~/.local/bin/herdr-box from a project directory.")
     except (OSError, ValueError, tarfile.TarError, KeyError, subprocess.CalledProcessError) as error:
         sys.exit(f"herdr-box: {error}")

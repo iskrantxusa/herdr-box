@@ -23,6 +23,34 @@ class LauncherTest(unittest.TestCase):
             with self.subTest(url=url), self.assertRaises(ValueError):
                 box["proxy_outbound"](url)
 
+    def test_tunnel(self):
+        config = dict(DEFAULT, network="tunnel", tunnel_ip="10.8.0.2")
+        interfaces = [dict(ifname="vpn0", flags=["UP"],
+                           addr_info=[dict(local="10.8.0.2", prefixlen=30)])]
+        with patch.object(sp, "run") as route:
+            route.return_value = sp.CompletedProcess([], 0, b'[{"dev":"vpn0"}]')
+            policy = box["gateway"](config, "/ns", interfaces)
+            route.return_value = sp.CompletedProcess([], 0, b'[{"dev":"eth0"}]')
+            with self.assertRaisesRegex(ValueError, "vpn0"):
+                box["gateway"](config, "/ns", interfaces)
+        upstream = policy["outbounds"][0]
+        self.assertEqual(upstream["inet4_bind_address"], "10.8.0.2")
+        self.assertEqual(upstream["bind_interface"], "vpn0")
+        self.assertEqual(policy["route"]["final"], "tunnel")
+        self.assertEqual(policy["dns"]["servers"][0]["detour"], "tunnel")
+        self.assertNotIn("127.0.0.1", str(policy))
+        self.assertIn(dict(ip_version=6, action="reject"), policy["route"]["rules"])
+        self.assertEqual(box["containerfile"](config), box["containerfile"](DEFAULT))
+
+    def test_invalid_or_unavailable_tunnel(self):
+        for value in (None, 1, "eth0", "0.0.0.0", "127.0.0.1", "ff00::1", "10.8.0.2"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "tunnel_ip"):
+                box["gateway"](dict(network="tunnel", tunnel_ip=value), "/ns", [])
+        with self.assertRaisesRegex(ValueError, "network"):
+            box["gateway"](dict(DEFAULT, network="unknown"), "/ns", [])
+        legacy = box["gateway"](dict(proxy=DEFAULT["proxy"]), "/ns", [])
+        self.assertEqual(legacy["route"]["final"], "proxy")
+
     def test_build_context(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(sp, "run") as run:
             run.return_value.returncode = 1

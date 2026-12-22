@@ -8,7 +8,7 @@
 
 </div>
 
-Start [Herdr](https://github.com/herdrdev/herdr) with Codex, OpenCode 2, [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) and [Pi](https://pi.dev/) in a rootless Podman container. The folder you launch from becomes `/workspace`. Each project gets its own Herdr server and terminal layout. A host-side gateway routes runtime traffic through your proxy.
+Start [Herdr](https://github.com/herdrdev/herdr) with Codex, OpenCode 2, [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) and [Pi](https://pi.dev/) in a rootless Podman container. The folder you launch from becomes `/workspace`. Each project gets its own Herdr server and terminal layout. A host-side gateway routes runtime traffic through your proxy or an existing VPN tunnel.
 
 ```text
 Linux host                                   Rootless container
@@ -21,7 +21,7 @@ Project-specific state ───────────────────
                                              │        ├─ OpenCode           │
                                              │        ├─ DeepSeek Harness   │
                                              │        └─ Pi                 │
-Upstream proxy ◀──── sing-box ◀──── TUN ─────┤ TCP, UDP and DNS             │
+Proxy or VPN ◀────── sing-box ◀──── TUN ─────┤ TCP, UDP and DNS             │
                                              └──────────────────────────────┘
 ```
 
@@ -42,7 +42,7 @@ The installer reuses a compatible sing-box 1.14.x with gVisor or downloads sing-
 - Linux with rootless Podman, subordinate UID/GID ranges, a user runtime directory and access to `/dev/net/tun`.
 - Python 3.11+ at `/usr/bin/python3`, curl, tar, iproute2 and util-linux.
 - For the default interactive X11 clipboard, install tmux, xclip and python3-xlib. Set `clipboard = "off"` to skip this integration.
-- A running proxy. The default is SOCKS5 at `127.0.0.1:3128` on the host.
+- A running proxy (default SOCKS5 at `127.0.0.1:3128`) or an existing IPv4 tunnel on the host.
 
 <details>
 <summary>Debian 12 / Ubuntu 24.04 package example</summary>
@@ -58,7 +58,7 @@ Run the installer as your own user. The installer does not change system package
 
 ## First session
 
-Start your proxy or edit `~/.config/herdr-box/config.toml` to point to a different one. Then choose a project.
+Start your proxy or configure a [host tunnel](#host-tunnel) in `~/.config/herdr-box/config.toml`. Then choose a project.
 
 ```sh
 cd ~/projects/my-app
@@ -87,6 +87,7 @@ Use a second host terminal for session management. Save agent work before stoppi
 | Command | Effect |
 | --- | --- |
 | `herdr-box` or `herdr-box run` | Start in the current directory |
+| `herdr-box --network tunnel` or `herdr-box --network proxy` | Select the network for this launch and its restarts |
 | `herdr-box --config ~/.config/herdr-box/work.toml` | Start with another configuration |
 | `herdr-box list` | Show projects, profiles, containers and control status |
 | `herdr-box restart` | Reload the original config and recreate the container in its terminal |
@@ -105,6 +106,7 @@ The installer creates `$XDG_CONFIG_HOME/herdr-box/config.toml` (default `~/.conf
 
 ```toml
 profile = "~/.local/share/herdr-box/profile"
+network = "proxy"
 proxy = "socks5://127.0.0.1:3128"
 direct_allow = []
 clipboard = "manual"
@@ -135,12 +137,29 @@ The project ID uses the resolved project and profile paths. On first launch, onl
 
 The runtime container starts with `--network=none`. The host runs sing-box and places a TUN interface in the container’s network namespace. Agents use ordinary sockets and local DNS. The launcher removes standard proxy environment variables. A generated resolver file is mounted read-only.
 
+### Proxy
+
 | Proxy | Runtime traffic |
 | --- | --- |
 | `socks5://host:port` | TCP and UDP when the proxy supports UDP ASSOCIATE |
 | `http://host:port` or `https://host:port` | TCP via CONNECT. Ordinary proxied UDP is blocked |
 
-External DNS uses DNS over HTTPS through the proxy. The host resolves the proxy hostname and explicit direct domain exceptions. Private, special-use and locally connected subnets are blocked by default. Restart after changing networks or VPNs.
+### Host tunnel
+
+Choose the IPv4 address **assigned to the tunnel on the host**. For example, if `ip -4 addr show dev tun0` shows `10.8.0.2/24`, set these top-level keys in the config.
+
+```toml
+network = "tunnel"
+tunnel_ip = "10.8.0.2"
+```
+
+The host must already route traffic from this address through the tunnel. Check with `ip -4 route get 1.1.1.1 from 10.8.0.2`. The launcher checks the device and route, then binds outgoing IPv4 sockets to both the address and the interface. It does not create a VPN or change host routes. External IPv6 is blocked in this mode.
+
+Keep the `proxy` line to switch back with `herdr-box --network proxy`. Without a CLI override, `network` selects the mode and defaults to `"proxy"`. If the tunnel is unavailable, the launcher refuses to start in tunnel mode. If it goes down, ordinary traffic cannot fall back to another interface or the proxy. Restart the session after reconnecting.
+
+### DNS and direct exceptions
+
+External DNS uses DNS over HTTPS through the selected route. The host resolves the proxy hostname and explicit direct domain exceptions. Private, special-use and locally connected subnets are blocked by default. Restart after changing networks or VPNs.
 
 To allow specific direct destinations, edit the existing setting. Each exception permits TCP and UDP for one exact address and port.
 
@@ -149,7 +168,7 @@ direct_allow = ["git.internal.example:22", "192.168.10.8:443", "[fd00::8]:443"]
 ```
 
 > [!WARNING]
-> A loopback exception exposes that **host port** to the agents. Direct exceptions can still work when the proxy is down. Image builds and installer downloads use host or build networking outside the runtime proxy policy. Only use trusted recipes, Podman defaults and OCI hooks.
+> A loopback exception exposes that **host port** to the agents. Direct exceptions bypass both modes and can still work during an outage. Image builds and installer downloads use host or build networking outside the runtime policy. Only use trusted recipes, Podman defaults and OCI hooks.
 
 ## Clipboard
 
@@ -173,6 +192,7 @@ Run from a checkout. Integration tests need a working rootless Podman setup and 
 ```sh
 python3 -B -m unittest discover -s tests
 unshare -Urn python3 tests/gateway.py "$(command -v sing-box)"
+unshare -Urn python3 tests/tunnel.py "$(command -v sing-box)"
 python3 tests/podman.py
 python3 tests/clipboard.py
 python3 tests/control.py
