@@ -8,7 +8,7 @@
 
 </div>
 
-Start [Herdr](https://github.com/herdrdev/herdr) with Codex and OpenCode in a rootless Podman container. The folder you launch from becomes `/workspace`. Each project gets its own Herdr server and terminal layout. A host-side gateway routes runtime traffic through your proxy.
+Start [Herdr](https://github.com/herdrdev/herdr) with Codex, OpenCode, [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) and [Pi](https://pi.dev/) in a rootless Podman container. The folder you launch from becomes `/workspace`. Each project gets its own Herdr server and terminal layout. A host-side gateway routes runtime traffic through your proxy.
 
 ```text
 Linux host                                   Rootless container
@@ -18,7 +18,9 @@ Dedicated profile ────────────────────�
 Project-specific state ─────────────────────▶│ /home/node/.config/herdr     │
                                              │                              │
                                              │ Herdr ─┬─ Codex              │
-                                             │        └─ OpenCode           │
+                                             │        ├─ OpenCode           │
+                                             │        ├─ DeepSeek Harness   │
+                                             │        └─ Pi                 │
 Upstream proxy ◀──── sing-box ◀──── TUN ─────┤ TCP, UDP and DNS             │
                                              └──────────────────────────────┘
 ```
@@ -63,10 +65,20 @@ cd ~/projects/my-app
 herdr-box
 ```
 
-The first launch builds the image. Open a shell pane in Herdr and run `codex` or `opencode`. Use the agent’s supported device sign-in or API key flow inside the container. Run `pwd` to see `/workspace` and `ls -a` to check the project contents.
+The first launch builds the image. Open a shell pane in Herdr and run `pwd` to see `/workspace`. Use the agent’s supported device sign-in or API key flow inside the container.
+
+| Agent | Run in a Herdr pane |
+| --- | --- |
+| Codex | `codex` |
+| OpenCode | `opencode` |
+| DeepSeek Harness (DSH) | `dsh headless "Summarize this project"` |
+| Pi | `pi` |
+
+For Pi status updates in Herdr, run `herdr integration install pi` before starting Pi. DSH runs as a standalone CLI. Use `dsh headless --help` for options. The launcher does not publish its web interface to the host.
 
 > [!IMPORTANT]
 > Agents can edit the project **on the host** and read everything in the mounted profile, including credentials, history and existing Unix sockets. Give each trust boundary its own profile. Keep the launcher, configuration and private keys outside both mounted directories.
+> Review [DSH's session log settings](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/session/session-log-deepseek/README.md) before using the official DeepSeek API. Its default configuration allows session log uploads.
 
 ## Commands
 
@@ -100,6 +112,8 @@ command = ["herdr"]
 ```
 
 Add tools under `[install]`, for example `jq = "apt-get update && apt-get install -y jq"`. Recipes run in declaration order. Changing them selects a new image. Pin package versions in the recipes if you need repeatable builds.
+
+Upgrading an existing profile? Update the launcher, then copy the `dsh` and `pi` entries from [the example](config.example.toml) into your existing `[install]` section. Close the old launcher and run `herdr-box` again. DSH stores its settings in `<profile>/dsh` and Pi uses `<profile>/pi/agent`.
 
 ### What persists
 

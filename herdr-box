@@ -27,7 +27,7 @@ from urllib.parse import unquote, urlsplit
 PODMAN = ["podman", "--remote=false"]
 HOME = "/home/node"
 DNS = "172.30.255.2"
-BASE = """FROM docker.io/library/node:24-bookworm
+BASE = """FROM docker.io/library/node:24.24.0-bookworm
 RUN apt-get update && apt-get install -y --no-install-recommends git openssh-client ripgrep && rm -rf /var/lib/apt/lists/*
 """
 SPECIAL = ["0.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
@@ -322,6 +322,8 @@ def session(args, directory, tag, project, profile, herdr, policy, command, clip
                 "--mount", mount(herdr, HOME + "/.config/herdr"),
                 "--mount", mount(resolver, "/etc/resolv.conf") + ",ro",
                 "-w", "/workspace", "-e", "HOME=" + HOME, "-e", "CODEX_HOME=" + HOME + "/.config/codex",
+                "-e", "DSH_HOME=" + HOME + "/.config/dsh",
+                "-e", "PI_CODING_AGENT_DIR=" + HOME + "/.config/pi/agent",
                 "-e", "XDG_DATA_HOME=" + HOME + "/.config/data", "--entrypoint=/bin/sh",
                 tag, "-c", "trap 'exit 0' TERM; sleep infinity & wait"], check=True, stdout=sp.DEVNULL)
         info = json.loads(sp.check_output([*PODMAN, "inspect", "--type", "container", name]))[0]
@@ -350,7 +352,7 @@ def session(args, directory, tag, project, profile, herdr, policy, command, clip
         else:
             raise RuntimeError("Маршрут через herdr0 не готов")
         tty = ["-it"] if sys.stdin.isatty() else ["-i"]
-        launch = '''mkdir -p -m 700 -- "$CODEX_HOME" "$XDG_DATA_HOME"
+        launch = '''mkdir -p -m 700 -- "$CODEX_HOME" "$XDG_DATA_HOME" "$DSH_HOME" "$PI_CODING_AGENT_DIR"
 if command -v opencode >/dev/null; then
     mkdir -p -m 700 -- "${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
 fi

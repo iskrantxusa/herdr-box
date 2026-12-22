@@ -23,11 +23,19 @@ test -d "$XDG_DATA_HOME"
 herdr --version
 codex --version
 opencode --version
+dsh --version
+dsh headless --dump-config >/dev/null
+test -s "$DSH_HOME/profiles/headless/cordis.yml"
+pi --version
 herdr integration install opencode
 test -s "$HOME/.config/opencode/plugins/herdr-agent-state.js"
+herdr integration install pi
+test -s "$PI_CODING_AGENT_DIR/extensions/herdr-agent-state.ts"
 echo workspace >>result
 echo profile >>"$CODEX_HOME/probe"
 echo data >>"$XDG_DATA_HOME/probe"
+echo dsh >>"$DSH_HOME/probe"
+echo pi >>"$PI_CODING_AGENT_DIR/probe"
 """
 
 
@@ -106,7 +114,8 @@ def main():
             sp.run([str(ROOT / "herdr-box"), "--config", str(config)], cwd=workspace, check=True,
                    stdin=sp.DEVNULL, env=dict(os.environ, XDG_STATE_HOME=str(base / "state"), ALL_PROXY="http://sentinel.invalid:4721"))
         for path, value in [(workspace / "result", "workspace"), (profile / "codex/probe", "profile"),
-                            (profile / "data/probe", "data")]:
+                            (profile / "data/probe", "data"), (profile / "dsh/probe", "dsh"),
+                            (profile / "pi/agent/probe", "pi")]:
             assert path.read_text().splitlines() == [value, value]
             assert path.stat().st_uid == os.getuid()
         parallel(base, example, profile)

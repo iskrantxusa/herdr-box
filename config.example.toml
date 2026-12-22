@@ -19,3 +19,5 @@ chmod 0755 /usr/local/bin/herdr
 '''
 codex = "npm install -g @openai/codex"
 opencode = "npm install -g opencode-ai"
+dsh = "npm install -g @deepseek-ai/dsh@0.3.0-rc.4 && npm cache clean --force"
+pi = "npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.11.0 && npm cache clean --force"
