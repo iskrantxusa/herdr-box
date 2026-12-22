@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import shutil
 import subprocess as sp
 import tempfile
 import termios
@@ -41,6 +42,16 @@ def main():
         cmd = ["/usr/bin/python3", "-I", "-c", WRAPPER, str(ROOT / "herdr-box"),
                str(runtime), "--config", str(config)]
         env = dict(os.environ, XDG_STATE_HOME=str(base / "state"), TERM="xterm-256color")
+        # Label both gateway streams without generating network traffic.
+        env["REAL_GATEWAY"] = shutil.which("sing-box")
+        env["PATH"] = str(base) + os.pathsep + env["PATH"]
+        gateway = base / "sing-box"
+        gateway.write_text("""#!/bin/sh
+echo "out-$TEST_PROJECT"
+echo "err-$TEST_PROJECT" >&2
+exec "$REAL_GATEWAY" "$@"
+""")
+        gateway.chmod(0o700)
         projects = [base / "one", base / "two"]
         children = []
 
@@ -66,13 +77,19 @@ def main():
                 if not pid:
                     os.chdir(project)
                     termios.tcsetwinsize(0, (30, 100))
-                    os.execve(cmd[0], cmd, env)
+                    os.execve(cmd[0], cmd, dict(env, TEST_PROJECT=project.name))
                 children.append((pid, fd))
             for _, fd in children:
                 threading.Thread(target=drain, args=(fd,), daemon=True).start()
             ready()
             before = set(manage("list"))
             assert len(before) == 2
+            logs = list(runtime.glob("*/gateway.log"))
+            assert len(logs) == 2 and all(log.stat().st_mode & 0o777 == 0o600 for log in logs)
+            for project in projects:
+                output = sp.check_output([*cmd, "logs"], cwd=project, env=env, text=True, timeout=10)
+                assert f"out-{project.name}\nerr-{project.name}" in output, output
+                assert all(f"out-{p.name}" not in output for p in projects if p != project)
             config.write_text(original + "\n[broken")
             manage("restart", "--all", success=False)
             assert set(manage("list")) == before
@@ -85,17 +102,20 @@ def main():
             assert len(before & after) == 1
             manage("restart", "--all")
             ready()
+            assert not any(log.exists() for log in logs)
             assert (projects[1] / "reloaded").exists()
             assert not after.intersection(manage("list"))
             manage("stop")
             assert len(manage("list")) == 1
             manage("stop", "--all")
             assert not manage("list")
+            manage("logs", success=False)
         finally:
             for pid, fd in children:
                 os.close(fd)
             for pid, _ in children:
                 os.waitpid(pid, 0)
+        assert not list(runtime.glob("*/gateway.log"))
 
 
 if __name__ == "__main__":

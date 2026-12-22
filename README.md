@@ -90,6 +90,7 @@ Use a second host terminal for session management. Save agent work before stoppi
 | `herdr-box --network tunnel` or `herdr-box --network proxy` | Select the network for this launch and its restarts |
 | `herdr-box --config ~/.config/herdr-box/work.toml` | Start with another configuration |
 | `herdr-box list` | Show projects, profiles, containers and control status |
+| `herdr-box logs` | Show the last 100 gateway log lines for the current project and profile |
 | `herdr-box restart` | Reload the original config and recreate the container in its terminal |
 | `herdr-box stop` | Ask the current project’s Herdr server to shut down |
 | `herdr-box restart --all` | Restart all managed sessions for this user |
@@ -136,6 +137,8 @@ The project ID uses the resolved project and profile paths. On first launch, onl
 ## Networking
 
 The runtime container starts with `--network=none`. The host runs sing-box and places a TUN interface in the container’s network namespace. Agents use ordinary sockets and local DNS. The launcher removes standard proxy environment variables. A generated resolver file is mounted read-only.
+
+To inspect proxy or tunnel errors, run `herdr-box logs` from the project directory in a second host terminal. The gateway writes to a private `gateway.log` outside the container. Stopping or restarting the session removes the log. If gateway startup fails, the launcher prints up to 10 recent lines before cleanup. For sessions started with an older launcher, stop and launch again once to enable logging.
 
 ### Proxy
 

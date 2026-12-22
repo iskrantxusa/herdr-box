@@ -13,6 +13,15 @@ DEFAULT = tomllib.loads((ROOT / "config.example.toml").read_text())
 
 
 class LauncherTest(unittest.TestCase):
+    def test_gateway_tail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "gateway.log"
+            log.touch()
+            self.assertEqual(box["gateway_tail"](log), "")
+            log.write_bytes(b"old\n" * 20000 + b"\x1b[31mWARN\x1b[0m\nlast\x07\n")
+            self.assertEqual(box["gateway_tail"](log, 2), "WARN\nlast")
+            self.assertEqual(len(box["gateway_tail"](log).splitlines()), 100)
+
     def test_bad_rules(self):
         for value in ("*.example.com:443", "bad:0", "[fd00::1]:65536", "127.0.0.1", "a,b:2", ""):
             with self.subTest(value=value), self.assertRaises(ValueError):

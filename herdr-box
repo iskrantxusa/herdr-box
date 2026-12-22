@@ -239,6 +239,16 @@ def running(runtime):
                 yield name, mounts["/workspace"], mounts[HOME + "/.config"], directory / "control.sock"
 
 
+def gateway_tail(path, lines=100):
+    with path.open("rb") as log:
+        size = log.seek(0, os.SEEK_END)
+        log.seek(max(0, size - 65536))
+        text = log.read(65536).decode("utf-8", errors="replace")
+    # Strip sing-box colors and terminal controls from network diagnostics.
+    text = re.sub(r"\x1b\[[0-9;]*m|[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", text)
+    return "\n".join(text.splitlines()[-lines:])
+
+
 def manage(args, runtime):
     target = None
     if args.action != "list" and not args.all:
@@ -248,6 +258,12 @@ def manage(args, runtime):
     for name, project, profile, path in list(running(runtime)):
         if target and target != (project, profile):
             continue
+        if args.action == "logs":
+            try:
+                print(gateway_tail(path.with_name("gateway.log")) or "Журнал sing-box пока пуст")
+            except FileNotFoundError:
+                raise RuntimeError("Журнал sing-box недоступен. Старую сессию запустите заново") from None
+            return 0
         found = True
         print(f"{project}  {profile}  {name}  ", end="", flush=True)
         try:
@@ -368,17 +384,21 @@ def session(args, directory, tag, project, profile, herdr, policy, command, clip
             inbound["netns"] = netns
         conf = directory / "gateway.json"
         conf.write_text(json.dumps(policy))
-        gw = sp.Popen([*PODMAN, "unshare", "sing-box", "run", "-c", str(conf)], start_new_session=True)
+        log_path = directory / "gateway.log"
+        with log_path.open("xb") as log:
+            log_path.chmod(0o600)
+            gw = sp.Popen([*PODMAN, "unshare", "sing-box", "run", "-c", str(conf)],
+                          stdin=sp.DEVNULL, stdout=log, stderr=sp.STDOUT, start_new_session=True)
         for _ in range(100):
             if gw.poll() is not None:
-                raise RuntimeError("sing-box завершился до запуска Herdr")
+                raise RuntimeError(f"sing-box завершился до запуска Herdr\n{gateway_tail(log_path, 10)}".rstrip())
             probe = sp.run([*PODMAN, "unshare", "nsenter", "--net=" + netns, "ip", "route",
                             "get", "1.1.1.1"], capture_output=True)
             if probe.returncode == 0 and b"dev herdr0 " in probe.stdout:
                 break
             time.sleep(.1)
         else:
-            raise RuntimeError("Маршрут через herdr0 не готов")
+            raise RuntimeError(f"Маршрут через herdr0 не готов\n{gateway_tail(log_path, 10)}".rstrip())
         tty = ["-it"] if sys.stdin.isatty() else ["-i"]
         launch = '''mkdir -p -m 700 -- "$CODEX_HOME" "$XDG_DATA_HOME" "$DSH_HOME" "$PI_CODING_AGENT_DIR"
 if command -v opencode >/dev/null; then
@@ -412,7 +432,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path(os.environ.get(
         "XDG_CONFIG_HOME", Path.home() / ".config")) / "herdr-box/config.toml")
-    parser.add_argument("action", choices=["run", "build", "list", "stop", "restart"], default="run", nargs="?")
+    parser.add_argument("action", choices=["run", "build", "list", "logs", "stop", "restart"], default="run", nargs="?")
     parser.add_argument("--all", action="store_true", help="все проекты для stop или restart")
     parser.add_argument("--network", choices=["proxy", "tunnel"], help="режим сети для run")
     args = parser.parse_args()
@@ -420,7 +440,7 @@ def main():
         parser.error("--network доступен только для run")
     if args.all and args.action not in ("stop", "restart"):
         parser.error("--all доступен для stop и restart")
-    if args.action in ("list", "stop", "restart"):
+    if args.action in ("list", "logs", "stop", "restart"):
         return manage(args, Path(os.environ["XDG_RUNTIME_DIR"]).resolve())
     args.pending = None
     try:
