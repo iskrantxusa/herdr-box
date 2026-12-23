@@ -4,7 +4,7 @@
 
 **Run a team of coding agents from a single project directory on Linux.**
 
-[Install](#install) · [First session](#first-session) · [Commands](#commands) · [Networking](#networking) · [Clipboard](#clipboard) · [Tests](#tests)
+[Install](#install) · [First session](#first-session) · [Commands](#commands) · [Configuration](#configuration) · [Plugins & MCP](#plugins-skills-and-mcp) · [Networking](#networking) · [Clipboard](#clipboard) · [Tests](#tests)
 
 </div>
 
@@ -65,7 +65,7 @@ cd ~/projects/my-app
 herdr-box
 ```
 
-The first launch builds the image and downloads [Ponytail and OpenSpec](#plugins-skills-and-mcp) through your proxy or tunnel. Open a shell pane in Herdr and run `pwd` to see `/workspace`. Use the agent’s supported device sign-in or API key flow inside the container.
+The first launch builds the image using Podman’s build network. Once the runtime gateway is ready, the container downloads [Ponytail and OpenSpec](#plugins-skills-and-mcp) through your proxy or tunnel. Open a shell pane in Herdr and run `pwd` to see `/workspace`. Use the agent’s supported device sign-in or API key flow inside the container.
 
 | Agent | Run in a Herdr pane |
 | --- | --- |
@@ -99,7 +99,15 @@ Use a second host terminal for session management. Save agent work before stoppi
 
 Without `--all`, the current directory and selected profile identify the session. Pass the same `--config` if you use a custom profile. A second launch of the same pair is blocked. Different projects can run concurrently.
 
-The launcher waits up to 10 seconds for a graceful shutdown. A timeout is reported without forcing the container down. A restart acknowledgment means the replacement container was created. Check its terminal for application startup errors. Sessions launched before management support need one manual restart.
+The launcher waits up to 10 seconds for a graceful shutdown. A timeout is reported without forcing the container down. A restart acknowledgment means the replacement container was created. Check its terminal for application startup errors. Run management commands from the same project directory on the host.
+
+| What changed | How to apply it |
+| --- | --- |
+| Plugin versions, MCP lists or other config settings | `herdr-box restart` reloads the config in the original terminal |
+| Launcher update or a newly exported MCP secret | Save your work, then run `herdr-box stop && herdr-box` in the shell with the new environment |
+| Network selected with `--network` | Stop the session and launch it with the new flag |
+
+A restart keeps the original launcher process and its environment. If you use a custom profile, pass the same `--config` to both commands.
 
 ## Configuration
 
@@ -135,7 +143,31 @@ Define each source once, then select it by name for each agent. New installation
 | Pi | Pi package | CLI and skills | User `mcp.json` |
 | DSH | Skills only | CLI and skills | Headless profile patch |
 
-For example, to give Codex two MCP servers, edit its existing table and add the server definitions. Use commands and addresses reachable **inside the container**.
+#### Choose plugins per agent
+
+These entries from the default config show how GitHub and npm sources map to an agent. Edit existing tables in place. TOML rejects duplicate table headers.
+
+```toml
+[plugins.ponytail]
+source = "github:DietrichGebert/ponytail"
+version = "5.4.0"
+
+[plugins.openspec]
+source = "npm:@fission-ai/openspec"
+version = "2.3.0"
+
+[agents.pi]
+plugins = ["ponytail", "openspec"]
+mcp = []
+```
+
+To keep only OpenSpec in Pi, change its list to `plugins = ["openspec"]`. The other agents keep their selections. The OpenSpec CLI is available throughout the container if any agent selects it. Each agent has its own skill list.
+
+Numeric GitHub versions select tags with a `v` prefix. Other tags are used verbatim. Pin an exact version for npm. Use the plugin’s native name for Codex. The launcher recognizes Codex manifests, OpenCode 2 plugin directories, Pi packages and portable `skills/<name>/SKILL.md` bundles. GitHub releases must be ready to run. The package installer skips npm lifecycle scripts.
+
+#### Connect MCP servers
+
+To give Codex two servers, edit its existing table and add the server definitions. Use commands and addresses reachable **inside the container**.
 
 ```toml
 [agents.codex]
@@ -151,21 +183,30 @@ url = "https://example.com/mcp"
 # bearer_token_env = "HERDR_MCP_TOKEN"
 ```
 
-Replace the example endpoints with your own. A local command starts over stdio when the client connects. For an npm server use `command = ["npx", "-y", "package@version"]` with a trusted package. A URL selects Streamable HTTP. Export any named `HERDR_MCP_*` variables on the host before launching. Only selected variable names go into generated settings. **Every agent in that session can access the forwarded values.** Use separate profiles for separate trust boundaries.
+Replace the example endpoints with your own. To share a server with another agent, add its name to that agent’s `mcp` list.
 
-For a new plugin, add a table like this and include its name in the desired agents’ lists.
+- **stdio** starts the configured command when the client connects. For an npm server, use `command = ["npx", "-y", "package@version"]` with a trusted package. The client runs this separately from plugin installation.
+- **Streamable HTTP** connects to the configured URL. Use HTTPS for remote services that require a token.
 
-```toml
-[plugins.example]
-source = "github:owner/repository"
-version = "1.2.3"
-```
+> [!WARNING]
+> Only install code you trust with your project and profile. For credentials, uncomment the relevant `env` or `bearer_token_env` line and export the named variable on the host before launch. Names must start with `HERDR_MCP_` and contain only uppercase letters, digits and underscores. **Every agent in the session can read forwarded values.** Use separate profiles for separate trust boundaries.
 
-Numeric GitHub versions select tags with a `v` prefix. Other tags are used verbatim. npm sources use `npm:package` or `npm:@scope/package`. Pin an exact version. Use the plugin's native name for Codex. The launcher recognizes Codex manifests, OpenCode 2 plugin directories, Pi packages and portable `skills/<name>/SKILL.md` bundles. GitHub releases must be ready to run. npm installation skips lifecycle scripts. Only install code you trust with the mounted project and profile.
+#### Apply and verify changes
 
-At startup the launcher synchronizes the selected extensions inside the container before Herdr starts. Downloads are cached by source and version in `<profile>/herdr-box/packages`. Projects sharing a profile share these settings and serialize setup. Changing a version requires a session restart. A failed setup stops that launch and can be retried. To clear managed entries for one agent, keep its table and set `plugins = []` and `mcp = []`. Omit an agent table to leave its profile alone. Keep manual settings outside managed sections and use distinct MCP names.
+Run `herdr-box restart` from the project directory on the host after editing the config. Extension changes do not require an image rebuild. Check the result in a Herdr pane.
 
-Run `openspec --version` in a pane to check the CLI. Setup leaves your project untouched. Run `openspec init` in the project only if you want to initialize it. Check MCP with `codex mcp list`, `pi mcp list`, `opencode mcp list` or `dsh headless --dump-config`. OpenCode can take a few seconds to populate its lists.
+| Agent | Inspect plugins or skills | Inspect MCP |
+| --- | --- | --- |
+| Codex | `codex plugin list` | `codex mcp list` |
+| OpenCode 2 | `opencode plugin list` | `opencode mcp list` |
+| Pi | `pi list` | `pi mcp list` |
+| DSH | `ls "$DSH_HOME/skills"` | `dsh headless --dump-config` |
+
+OpenCode can take a few seconds to populate its lists. DSH shows configuration only. Run `openspec --version` to check the CLI. Setup leaves your project untouched. Run `openspec init` only if you want to initialize the project.
+
+- **Updates** use the cached package until you change its source or version. Projects sharing a profile share these settings and run setup one at a time.
+- **Removal** requires keeping the agent table and setting `plugins = []` and `mcp = []`. Omitting the table skips synchronization for that agent. Keep manual settings outside managed sections and use distinct MCP names.
+- **Setup failures** stop the launch before Herdr starts. Check the error in the original terminal, correct the config or restore connectivity, then launch again.
 
 ### What persists
 
@@ -173,6 +214,7 @@ Run `openspec --version` in a pane to check the CLI. Setup leaves your project u
 | --- | --- |
 | Project edits | The directory where you launched herdr-box |
 | Agent credentials, settings and history | The configured `profile`, shared across projects that select it |
+| Downloaded extension packages | `<profile>/herdr-box/packages` |
 | Herdr layout, config and server sockets | `~/.local/state/herdr-box/projects/<id>/herdr` (respects `XDG_STATE_HOME`) |
 
 The project ID uses the resolved project and profile paths. On first launch, only `herdr/config.toml` is copied from the shared profile into the project’s Herdr state. Closing the terminal removes the container. Files outside persistent mounts are disposable.
