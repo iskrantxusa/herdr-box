@@ -44,7 +44,7 @@ def start(mode):
         base = Path(tmp)
         work = base / "work"
         work.mkdir()
-        config = (ROOT / "config.example.toml").read_text()
+        config = (ROOT / "config.example.toml").read_text().split("[plugins.")[0]
         config = config.replace('"~/.local/share/herdr-box/profile"', json.dumps(str(base / "profile")))
         config = config.replace('clipboard = "manual"', f'clipboard = "{mode}"')
         config = config.replace('["herdr"]', json.dumps(["python3", "-c", PROBE]))

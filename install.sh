@@ -20,7 +20,7 @@ install_herdr_box() {
     curl -fsSL --retry 3 'https://codeload.github.com/iskrantxusa/herdr-box/tar.gz/refs/heads/main' -o "$tmp/source.tar.gz"
     tar -xzf "$tmp/source.tar.gz" -C "$tmp" --strip-components=1 \
         herdr-box-main/install.py herdr-box-main/herdr-box \
-        herdr-box-main/herdr-clipboard herdr-box-main/config.example.toml
+        herdr-box-main/herdr-clipboard herdr-box-main/herdr-extensions herdr-box-main/config.example.toml
     /usr/bin/python3 -I "$tmp/install.py"
 }
 

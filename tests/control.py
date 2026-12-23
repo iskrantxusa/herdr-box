@@ -35,7 +35,7 @@ def main():
         runtime = base / "runtime"
         runtime.mkdir(mode=0o700)
         config = base / "config.toml"
-        example = (ROOT / "config.example.toml").read_text()
+        example = (ROOT / "config.example.toml").read_text().split("[plugins.")[0]
         original = example.replace('"~/.local/share/herdr-box/profile"', json.dumps(str(base / "profile")))
         original = original.replace('clipboard = "manual"', 'clipboard = "off"')
         config.write_text(original)

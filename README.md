@@ -33,7 +33,7 @@ On a Linux machine with [the prerequisites below](#prerequisites), run this as y
 curl -fsSL https://raw.githubusercontent.com/iskrantxusa/herdr-box/main/install.sh | sh && export PATH="$HOME/.local/bin:$PATH"
 ```
 
-[Review the bootstrap script](install.sh) and [Python installer](install.py) before running them. The command downloads the current `main` archive, installs the launcher and clipboard helper in `~/.local/bin`, and puts that directory on the current shell’s search path. To keep it there, add the `export` command to your shell profile.
+[Review the bootstrap script](install.sh) and [Python installer](install.py) before running them. The command downloads the current `main` archive, installs the launcher and its clipboard and extension helpers in `~/.local/bin`, and puts that directory on the current shell’s search path. To keep it there, add the `export` command to your shell profile.
 
 The installer reuses a compatible sing-box 1.14.x with gVisor or downloads sing-box 1.14.8 and verifies its SHA-256 checksum. Automatic gateway downloads support x86-64 and ARM64. Run the same command to update. Existing configuration is preserved. From a local checkout, run `./install.py`.
 
@@ -65,7 +65,7 @@ cd ~/projects/my-app
 herdr-box
 ```
 
-The first launch builds the image. Open a shell pane in Herdr and run `pwd` to see `/workspace`. Use the agent’s supported device sign-in or API key flow inside the container.
+The first launch builds the image and downloads [Ponytail and OpenSpec](#plugins-skills-and-mcp) through your proxy or tunnel. Open a shell pane in Herdr and run `pwd` to see `/workspace`. Use the agent’s supported device sign-in or API key flow inside the container.
 
 | Agent | Run in a Herdr pane |
 | --- | --- |
@@ -123,6 +123,49 @@ Close sessions using the profile and back up `<profile>/data/opencode` before th
 Update the launcher and replace the old `opencode-ai` recipe under `[install]` with the `opencode` line from [the example](config.example.toml). The new package is `@opencode/cli@2`. Copy the `dsh` and `pi` lines if missing. Start `herdr-box` again and check `opencode --version` in a pane.
 
 DSH stores its settings in `<profile>/dsh` and Pi uses `<profile>/pi/agent`.
+
+### Plugins, skills and MCP
+
+Define each source once, then select it by name for each agent. New installations include [Ponytail](https://github.com/DietrichGebert/ponytail) and [OpenSpec](https://github.com/Fission-AI/OpenSpec) for all four agents. MCP starts with no servers. To opt in on an existing installation, copy the `[plugins.*]` and `[agents.*]` tables from [config.example.toml](config.example.toml). Stop and launch existing sessions once after updating the launcher.
+
+| Agent | Ponytail | OpenSpec | MCP configuration |
+| --- | --- | --- | --- |
+| Codex | Local marketplace plugin. Review hooks in `/hooks` | CLI and skills | Managed section in Codex TOML |
+| OpenCode 2 | Server plugin | CLI and skills | Additional file via `OPENCODE_CONFIG` |
+| Pi | Pi package | CLI and skills | User `mcp.json` |
+| DSH | Skills only | CLI and skills | Headless profile patch |
+
+For example, to give Codex two MCP servers, edit its existing table and add the server definitions. Use commands and addresses reachable **inside the container**.
+
+```toml
+[agents.codex]
+plugins = ["ponytail", "openspec"]
+mcp = ["local", "docs"]
+
+[mcp.local]
+command = ["node", "/workspace/server.js"]
+# env = ["HERDR_MCP_KEY"]
+
+[mcp.docs]
+url = "https://example.com/mcp"
+# bearer_token_env = "HERDR_MCP_TOKEN"
+```
+
+Replace the example endpoints with your own. A local command starts over stdio when the client connects. For an npm server use `command = ["npx", "-y", "package@version"]` with a trusted package. A URL selects Streamable HTTP. Export any named `HERDR_MCP_*` variables on the host before launching. Only selected variable names go into generated settings. **Every agent in that session can access the forwarded values.** Use separate profiles for separate trust boundaries.
+
+For a new plugin, add a table like this and include its name in the desired agents’ lists.
+
+```toml
+[plugins.example]
+source = "github:owner/repository"
+version = "1.2.3"
+```
+
+Numeric GitHub versions select tags with a `v` prefix. Other tags are used verbatim. npm sources use `npm:package` or `npm:@scope/package`. Pin an exact version. Use the plugin's native name for Codex. The launcher recognizes Codex manifests, OpenCode 2 plugin directories, Pi packages and portable `skills/<name>/SKILL.md` bundles. GitHub releases must be ready to run. npm installation skips lifecycle scripts. Only install code you trust with the mounted project and profile.
+
+At startup the launcher synchronizes the selected extensions inside the container before Herdr starts. Downloads are cached by source and version in `<profile>/herdr-box/packages`. Projects sharing a profile share these settings and serialize setup. Changing a version requires a session restart. A failed setup stops that launch and can be retried. To clear managed entries for one agent, keep its table and set `plugins = []` and `mcp = []`. Omit an agent table to leave its profile alone. Keep manual settings outside managed sections and use distinct MCP names.
+
+Run `openspec --version` in a pane to check the CLI. Setup leaves your project untouched. Run `openspec init` in the project only if you want to initialize it. Check MCP with `codex mcp list`, `pi mcp list`, `opencode mcp list` or `dsh headless --dump-config`. OpenCode can take a few seconds to populate its lists.
 
 ### What persists
 
@@ -199,4 +242,6 @@ unshare -Urn python3 tests/tunnel.py "$(command -v sing-box)"
 python3 tests/podman.py
 python3 tests/clipboard.py
 python3 tests/control.py
+# Downloads extensions through the example proxy. Pass a host tunnel IPv4 as the first argument to use it instead.
+python3 tests/extensions.py
 ```

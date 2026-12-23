@@ -63,7 +63,7 @@ def install(bindir, config):
                 raise ValueError(f"Check {local}. Expected sing-box 1.14.x with gVisor")
             download_gateway(stage).replace(local)
             gateway = local
-        for name in ("herdr-clipboard", "herdr-box"):
+        for name in ("herdr-clipboard", "herdr-extensions", "herdr-box"):
             binary = stage / name
             shutil.copyfile(ROOT / name, binary)
             binary.chmod(0o755)

@@ -1,0 +1,89 @@
+import json
+import os
+from pathlib import Path
+import runpy
+import tempfile
+import tomllib
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+box = runpy.run_path(str(ROOT / "herdr-box"))
+ext = runpy.run_path(str(ROOT / "herdr-extensions"))
+DEFAULT = tomllib.loads((ROOT / "config.example.toml").read_text())
+
+
+class ExtensionTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        self.root = base / "herdr-box"
+        self.root.mkdir()
+        self.homes = {name: base / name for name in DEFAULT["agents"]}
+        self.enterContext(patch.dict(ext["sync"].__globals__, ROOT=self.root, HOMES=self.homes))
+
+    def test_selection_and_validation(self):
+        self.assertEqual(box["extensions"]({}), ({}, []))
+        agents, env = box["extensions"](DEFAULT)
+        self.assertEqual(env, [])
+        self.assertEqual(set(agents), {"codex", "pi", "opencode", "dsh"})
+        for options in agents.values():
+            self.assertEqual(options["plugins"], DEFAULT["plugins"])
+            self.assertEqual(options["mcp"], {})
+        self.assertEqual(box["containerfile"](DEFAULT), box["containerfile"](dict(DEFAULT, agents={})))
+        for config in (dict(agents={"other": {}}), dict(agents={"codex": {"plugins": ["missing"]}}),
+                       dict(DEFAULT, plugins={"ponytail": {"source": "github:../test", "version": "1"}})):
+            with self.assertRaises(ValueError):
+                box["extensions"](config)
+        for item in ({}, {"command": []}, {"url": "file:///tmp/x"}, {"command": ["x"], "url": "https://x"},
+                     {"url": "https://user:pass@example.org"}, {"command": ["x"], "env": ["HOME"]}):
+            with self.assertRaises(ValueError):
+                box["extensions"](dict(agents={"pi": {"mcp": ["test"]}}, mcp={"test": item}))
+
+    def test_mcp_preserves_user_entries_and_never_copies_secrets(self):
+        codex = self.homes["codex"] / "config.toml"
+        pi = self.homes["pi"] / "mcp.json"
+        dsh = self.homes["dsh"] / "profiles/headless/cordis.patch.yml"
+        ext["write"](codex, '# keep\n[mcp_servers.manual]\ncommand = "old"\n')
+        ext["save"](pi, {"mcpServers": {"manual": {"command": "old"}}})
+        ext["write"](dsh, "# keep\n[]\n")
+        config = dict(agents={agent: dict(mcp=["tool", "docs"]) for agent in self.homes},
+                      mcp=dict(tool=dict(command=["node", "x y"], env=["HERDR_MCP_KEY"]),
+                               docs=dict(url="https://example.org", bearer_token_env="HERDR_MCP_KEY")))
+        with patch.dict(os.environ, HERDR_MCP_KEY="sentinel-value"), patch("shutil.which", return_value="/bin/x"):
+            agents, env = box["extensions"](config)
+            self.assertEqual(env, ["HERDR_MCP_KEY"])
+            ext["sync"](agents)
+            files = [codex, pi, dsh, self.root / "opencode.json"]
+            original = [p.read_text() for p in files]
+            for content in original:
+                self.assertIn("HERDR_MCP_KEY", content)
+                self.assertNotIn("sentinel-value", content)
+            ext["sync"](agents)
+            self.assertEqual(original, [p.read_text() for p in files])
+            self.assertIn("manual", tomllib.loads(codex.read_text())["mcp_servers"])
+            self.assertIn("manual", json.loads(pi.read_text())["mcpServers"])
+            ext["sync"](box["extensions"](dict(agents={agent: {} for agent in self.homes}))[0])
+            self.assertEqual(set(tomllib.loads(codex.read_text())["mcp_servers"]), {"manual"})
+            self.assertEqual(set(json.loads(pi.read_text())["mcpServers"]), {"manual"})
+            self.assertEqual(dsh.read_text(), "# keep\n[]\n")
+
+    def test_cache_upgrade_and_removal(self):
+        def fake_npm(*cmd):
+            path = Path(cmd[cmd.index("--prefix") + 1]) / "node_modules/example/skills/sample/SKILL.md"
+            ext["write"](path, cmd[-1])
+
+        home = self.homes["dsh"]
+        ext["write"](home / "skills/manual/SKILL.md", "keep")
+        skill = home / "skills/sample/SKILL.md"
+        with patch("shutil.which", return_value="/bin/x"), patch.dict(ext["sync"].__globals__, run=fake_npm):
+            for version in ("1.0.0", "2.0.0"):
+                agents = {"dsh": dict(plugins=dict(sample=dict(source="npm:example", version=version)), mcp={})}
+                ext["sync"](agents)
+                self.assertEqual(skill.read_text(), "example@" + version)
+                with patch.dict(ext["sync"].__globals__, run=self.fail):
+                    ext["sync"](agents)
+            ext["sync"]({"dsh": dict(plugins={}, mcp={})})
+            self.assertFalse(skill.parent.is_symlink())
+            self.assertEqual((home / "skills/manual/SKILL.md").read_text(), "keep")

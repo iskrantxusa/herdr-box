@@ -34,7 +34,7 @@ class InstallerTest(unittest.TestCase):
             home = Path(tmp)
             archive = home / "source.tar.gz"
             with tarfile.open(archive, "w:gz") as bundle:
-                for name in ("herdr-box", "herdr-clipboard", "config.example.toml", "install.py"):
+                for name in ("herdr-box", "herdr-clipboard", "herdr-extensions", "config.example.toml", "install.py"):
                     bundle.add(ROOT / name, "herdr-box-main/" + name)
             curl = home / "curl"
             curl.write_text('#!/bin/sh\nfor dest do :; done\ncp "$HOME/source.tar.gz" "$dest"\n')
@@ -46,7 +46,7 @@ class InstallerTest(unittest.TestCase):
                        PATH=tmp + os.pathsep + os.environ["PATH"])
             subprocess.run(["sh"], input=(ROOT / "install.sh").read_bytes(),
                            cwd=tmp, env=env, check=True)
-            for name in ("herdr-box", "herdr-clipboard"):
+            for name in ("herdr-box", "herdr-clipboard", "herdr-extensions"):
                 binary = home / ".local/bin" / name
                 self.assertEqual(binary.read_bytes(), (ROOT / name).read_bytes())
                 self.assertTrue(os.access(binary, os.X_OK))

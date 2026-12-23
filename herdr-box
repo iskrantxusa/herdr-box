@@ -347,7 +347,54 @@ def interactive(args, directory, name, clipboard, bridge, exec_cmd):
             worker.join()
 
 
-def session(args, directory, tag, project, profile, herdr, policy, command, clipboard):
+def mcp_env(key, item):
+    if "command" in item:
+        if item.keys() - {"command", "env"} or not strings(item["command"], f"mcp.{key}.command"):
+            raise ValueError(f"mcp.{key}: ожидается command и необязательный env")
+        return strings(item.get("env", []), f"mcp.{key}.env")
+    url = item.get("url")
+    parsed = urlsplit(url) if isinstance(url, str) else None
+    if (item.keys() - {"url", "bearer_token_env"} or not parsed or not parsed.hostname
+            or parsed.scheme not in ("http", "https") or parsed.username is not None or parsed.port == 0):
+        raise ValueError(f"mcp.{key}: укажите command или URL http(s)")
+    return strings([item["bearer_token_env"]], f"mcp.{key}.bearer_token_env") if "bearer_token_env" in item else []
+
+
+def extensions(config):
+    agents = config.get("agents", {})
+    plugins = config.get("plugins", {})
+    servers = config.get("mcp", {})
+    if not all(isinstance(t, dict) for t in (agents, plugins, servers)):
+        raise ValueError("agents, plugins и mcp должны быть таблицами")
+    result = {}
+    secrets = set()
+    for agent, options in agents.items():
+        if agent not in ("codex", "opencode", "pi", "dsh") or not isinstance(options, dict):
+            raise ValueError(f"Неизвестный агент: {agent}")
+        if options.keys() - {"plugins", "mcp"}:
+            raise ValueError(f"agents.{agent}: допустимы plugins и mcp")
+        selected = result[agent] = {"plugins": {}, "mcp": {}}
+        for kind, catalog in (("plugins", plugins), ("mcp", servers)):
+            for key in strings(options.get(kind, []), f"agents.{agent}.{kind}"):
+                item = catalog.get(key)
+                if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", key) or not isinstance(item, dict):
+                    raise ValueError(f"agents.{agent}: проверьте [{kind}.{key}]")
+                if kind == "plugins":
+                    source, version = item.get("source"), item.get("version")
+                    if (item.keys() != {"source", "version"} or not isinstance(source, str)
+                            or not re.fullmatch(r"(github:[\w-]+/|npm:(@[\w.-]+/)?)\w[\w.-]*", source, re.ASCII)
+                            or not isinstance(version, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._+-]*", version)):
+                        raise ValueError(f"plugins.{key}: укажите source (github:owner/repo или npm:package) и version")
+                else:
+                    secrets.update(mcp_env(key, item))
+                selected[kind][key] = item
+    for key in secrets:
+        if not re.fullmatch(r"HERDR_MCP_[A-Z0-9_]+", key) or not os.environ.get(key):
+            raise ValueError(f"MCP: нужна заданная переменная хоста HERDR_MCP_* ({key})")
+    return result, sorted(secrets)
+
+
+def session(args, directory, tag, project, profile, herdr, policy, command, clipboard, addons):
     bridge = clipboard != "off" and sys.stdin.isatty() and bool(os.environ.get("DISPLAY"))
     name = "herdr-box-" + uuid.uuid4().hex
     resolver = directory / "resolv.conf"
@@ -399,6 +446,18 @@ def session(args, directory, tag, project, profile, herdr, policy, command, clip
             time.sleep(.1)
         else:
             raise RuntimeError(f"Маршрут через herdr0 не готов\n{gateway_tail(log_path, 10)}".rstrip())
+        agents, secrets = addons
+        extra_env = []
+        if agents:
+            helper = Path(__file__).resolve().with_name("herdr-extensions")
+            setup = sp.run([*PODMAN, "exec", "-i", "-w", "/tmp", name, "/usr/bin/python3", "-I", "-c",
+                            helper.read_text()], input=json.dumps(agents).encode())
+            if setup.returncode:
+                raise RuntimeError("Не удалось настроить расширения агентов")
+            for key in secrets:
+                extra_env.extend(["-e", key])
+            if "opencode" in agents:
+                extra_env.extend(["-e", "OPENCODE_CONFIG=" + HOME + "/.config/herdr-box/opencode.json"])
         tty = ["-it"] if sys.stdin.isatty() else ["-i"]
         launch = '''mkdir -p -m 700 -- "$CODEX_HOME" "$XDG_DATA_HOME" "$DSH_HOME" "$PI_CODING_AGENT_DIR"
 if command -v opencode >/dev/null; then
@@ -409,7 +468,9 @@ if command -v pi >/dev/null && command -v herdr >/dev/null && [ ! -e "$pi_hook" 
     herdr integration install pi >/dev/null || echo "herdr-box: Pi setup failed. Retry with herdr integration install pi" >&2
 fi
 exec "$@"'''
-        exec_cmd = [*PODMAN, "exec", *tty, name, "/bin/sh", "-ec", launch, "herdr-box", *command]
+        if any(p["source"] == "npm:@fission-ai/openspec" for a in agents.values() for p in a["plugins"].values()):
+            launch = 'export PATH="$PATH:$HOME/.config/herdr-box/bin"\n' + launch
+        exec_cmd = [*PODMAN, "exec", *tty, *extra_env, name, "/bin/sh", "-ec", launch, "herdr-box", *command]
         return interactive(args, directory, name, clipboard, bridge, exec_cmd)
     finally:
         try:
@@ -486,11 +547,11 @@ def settings(args):
     containerfile(config)
     interfaces = json.loads(sp.check_output(["ip", "-j", "address", "show"])) if args.action == "run" else None
     policy = gateway(config, "", interfaces)
-    return project, profile, config, command, clipboard, runtime, policy
+    return project, profile, config, command, clipboard, runtime, policy, extensions(config)
 
 
 def launch(args):
-    project, profile, config, command, clipboard, runtime, policy = settings(args)
+    project, profile, config, command, clipboard, runtime, policy, addons = settings(args)
     with tempfile.TemporaryDirectory(prefix="herdr-box-", dir=runtime) as tmp:
         directory = Path(tmp)
         if args.action == "build":
@@ -507,7 +568,7 @@ def launch(args):
                 raise RuntimeError(f"Herdr уже запущен для {project} с этим профилем") from None
             herdr = init_herdr(state, profile)
             tag = image(config, directory, False)
-            return session(args, directory, tag, project, profile, herdr, policy, command, clipboard)
+            return session(args, directory, tag, project, profile, herdr, policy, command, clipboard, addons)
 
 
 if __name__ == "__main__":

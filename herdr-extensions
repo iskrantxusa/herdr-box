@@ -1,0 +1,308 @@
+#!/usr/bin/python3 -I
+"""Synchronize trusted extensions inside the networked, unprivileged container."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+import tomllib
+
+CONFIG = Path.home() / ".config"
+ROOT = CONFIG / "herdr-box"
+HOMES = {"codex": CONFIG / "codex", "pi": CONFIG / "pi/agent",
+         "opencode": CONFIG / "opencode", "dsh": CONFIG / "dsh"}
+
+
+def write(path, text):
+    if path.exists() and path.read_text() == text:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as tmp:
+        tmp.write(text)
+    Path(tmp.name).replace(path)
+
+
+def load(path):
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def save(path, obj):
+    write(path, json.dumps(obj, indent=2, ensure_ascii=False) + "\n")
+
+
+def run(*cmd, **kwargs):
+    sp.run(cmd, check=True, stdin=sp.DEVNULL, stdout=sp.DEVNULL, timeout=120, **kwargs)
+
+
+def package(source, version):
+    kind, name = source.split(":", 1)
+    key = hashlib.sha256(f"{source}@{version}".encode()).hexdigest()[:24]
+    dest = ROOT / "packages" / key
+    spec = source == "npm:@fission-ai/openspec"
+    relative = Path("plugin") if kind == "github" else Path("node_modules") / name
+    if not dest.exists():
+        print(f"herdr-box: {source}@{version}", file=sys.stderr, flush=True)
+        dest.parent.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+            stage = Path(tmp)
+            if kind == "github":
+                ref = "v" + version if version[0].isdigit() else version
+                run("curl", "-fsSL", "--retry", "2", "--max-time", "75", "-o", stage / "repo.tgz",
+                    f"https://codeload.github.com/{name}/tar.gz/refs/tags/{ref}")
+                (stage / relative).mkdir()
+                run("tar", "-xzf", stage / "repo.tgz", "--strip-components=1", "-C", stage / relative)
+                (stage / "repo.tgz").unlink()
+            else:
+                run("npm", "install", "--no-audit", "--no-fund", "--no-update-notifier",
+                    "--ignore-scripts", "--fetch-retries=1",
+                    "--prefix", stage, f"{name}@{version}")
+            if not (stage / relative).is_dir():
+                raise ValueError(f"{source}@{version}: package directory missing")
+            if spec:
+                # init also scaffolds a project. Keep both its cwd and its global HOME private.
+                with tempfile.TemporaryDirectory() as work:
+                    project = Path(work) / "project"
+                    project.mkdir()
+                    env = dict(os.environ, HOME=work, XDG_CONFIG_HOME=work + "/.config",
+                               OPENSPEC_TELEMETRY="0", CODEX_HOME=work + "/.codex")
+                    run(stage / "node_modules/.bin/openspec", "init", "--scope", "global",
+                        "--tools", "codex,opencode,pi,dsh", "--no-animation", "--no-copilot-cloud",
+                        cwd=project, env=env)
+                    shutil.copytree(Path(work) / ".agents/skills", stage / "skills")
+            stage.rename(dest)
+    if not (dest / relative).is_dir() or (spec and not (dest / "node_modules/.bin/openspec").is_file()):
+        raise ValueError(f"Incomplete extension cache. Move {dest} aside and retry")
+    return dest / relative, dest if spec else None
+
+
+def link(path, target):
+    if path.is_symlink() and path.readlink() == target:
+        return
+    if path.exists() or path.is_symlink():
+        if not path.is_symlink() or not path.readlink().is_relative_to(ROOT / "packages"):
+            print(f"herdr-box: keeping existing {path}", file=sys.stderr)
+            return
+        path.unlink()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(target)
+
+
+def sync_skills(home, sources):
+    directory = home / "skills"
+    wanted = {}
+    for source in sources:
+        paths = list((source / "skills").glob("*/SKILL.md"))
+        if not paths:
+            raise ValueError(f"{home.name}: no supported plugin or skills in {source}")
+        for path in paths:
+            if path.parent.name in wanted:
+                raise ValueError(f"duplicate skill: {path.parent.name}")
+            wanted[path.parent.name] = path.parent
+    for item in directory.glob("*"):
+        if item.name not in wanted and item.is_symlink() and item.readlink().is_relative_to(ROOT / "packages"):
+            item.unlink()
+    for name, target in wanted.items():
+        link(directory / name, target)
+
+
+def codex_plugins(home, packages):
+    config = home / "config.toml"
+    current = tomllib.loads(config.read_text()) if config.exists() else {}
+    installed = current.get("plugins", {})
+    market = current.get("marketplaces", {}).get("herdr-box")
+    if market and market.get("source") != str(ROOT):
+        raise ValueError("Codex marketplace herdr-box already exists")
+    old = {key.split("@")[0] for key in installed if key.endswith("@herdr-box")}
+    for name in old - packages.keys():
+        run("codex", "plugin", "remove", f"{name}@herdr-box")
+    if not packages and not old:
+        return
+    entries = []
+    for name, path in packages.items():
+        if any(key.startswith(name + "@") and key != name + "@herdr-box" for key in installed):
+            print(f"herdr-box: keeping manual Codex plugin {name}", file=sys.stderr)
+            continue
+        entries.append(dict(name=name, source=dict(source="local", path="./" + str(path.relative_to(ROOT))),
+                            policy=dict(installation="AVAILABLE", authentication="ON_INSTALL")))
+    manifest = ROOT / ".agents/plugins/marketplace.json"
+    save(manifest, dict(name="herdr-box", plugins=entries))
+    if not market and entries:
+        run("codex", "plugin", "marketplace", "add", ROOT)
+    state = ROOT / "codex-plugins.json"
+    previous = load(state)
+    wanted = {}
+    for entry in entries:
+        name = entry["name"]
+        wanted[name] = entry["source"]["path"]
+        cache = home / "plugins/cache/herdr-box" / name
+        if name not in old or wanted[name] != previous.get(name) or not any(cache.glob("*/.codex-plugin/plugin.json")):
+            run("codex", "plugin", "add", f"{name}@herdr-box")
+    save(state, wanted)
+
+
+def mcp(agent, item):
+    if "url" in item:
+        server = dict(url=item["url"])
+        if agent == "opencode":
+            server["type"] = "remote"
+        if token := item.get("bearer_token_env"):
+            if agent == "codex":
+                server["bearer_token_env_var"] = token
+            else:
+                value = "{env:" + token + "}" if agent == "opencode" else "${" + token + "}"
+                server["headers"] = {"Authorization": "Bearer " + value}
+        return server
+    cmd = item["command"]
+    server = dict(command=cmd[0], args=cmd[1:])
+    if agent == "opencode":
+        server = dict(type="local", command=cmd)
+    if keys := item.get("env"):
+        if agent == "opencode":
+            server["environment"] = {k: "{env:" + k + "}" for k in keys}
+        elif agent == "codex":
+            server["env_vars"] = keys
+        else:
+            server["env"] = {k: "${" + k + "}" for k in keys}
+    return server
+
+
+def sync_pi(home, packages, servers):
+    settings = home / "settings.json"
+    data = load(settings)
+    current = data.get("packages", [])
+    keep = [p for p in current if not (isinstance(p, str) and p.startswith(str(ROOT / "packages") + "/"))]
+    if current != keep + packages:
+        data["packages"] = keep + packages
+        save(settings, data)
+    path = home / "mcp.json"
+    state = ROOT / "pi-mcp.json"
+    previous = load(state)
+    if servers or previous:
+        data = load(path)
+        existing = data.setdefault("mcpServers", {})
+        for key, value in previous.items():
+            if existing.get(key) == value:
+                del existing[key]
+        for key in servers.keys() & existing.keys():
+            if servers[key] != existing[key]:
+                raise ValueError(f"Pi: MCP {key} already exists in {path}")
+            del servers[key]
+        existing.update(servers)
+        save(path, data)
+        save(state, servers)
+
+
+def sync_block(path, body):
+    start, end = "# BEGIN herdr-box MCP\n", "# END herdr-box MCP\n"
+    text = path.read_text() if path.exists() else ""
+    if start in text or end in text:
+        if text.count(start) != 1 or text.count(end) != 1 or text.index(start) > text.index(end):
+            raise ValueError(f"Invalid managed block in {path}")
+        before, rest = text.split(start)
+        old, after = rest.split(end)
+        if old == body:
+            return
+        text = before + after
+    elif not body:
+        return
+    if path.suffix == ".yml":
+        lines = [s.strip() for s in text.splitlines() if s.strip() and not s.lstrip().startswith("#")]
+        if lines == ["[]"]:
+            text = "".join(s for s in text.splitlines(True) if s.strip() != "[]")
+        elif lines and not lines[0].startswith("- "):
+            raise ValueError(f"Expected a block-style YAML list in {path}")
+        if not body and not lines:
+            text += "[]\n"
+    if body:
+        text = text.rstrip() + "\n" + start + body + end
+    if path.suffix == ".toml":
+        tomllib.loads(text)
+    write(path, text)
+
+
+def sync_dsh(home, servers):
+    path = home / "profiles/headless/cordis.patch.yml"
+    if servers and not path.exists():
+        run("dsh", "headless", "--dump-config")
+    body = ""
+    for key, item in servers.items():
+        if "command" in item:
+            command, *args = item["command"]
+            server = dict(serverName=key, transport="stdio", command=command, args=args)
+        else:
+            server = dict(serverName=key, transport="streamable-http", url=item["url"])
+        body += f"- insert:\n    - id: herdr-box-{key}\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n"
+        for field, value in server.items():
+            body += f"        {field}: {json.dumps(value)}\n"
+        if keys := item.get("env"):
+            body += "        env:\n"
+            for name in keys:
+                body += f"          {name}: !!js process.env.{name}\n"
+        if token := item.get("bearer_token_env"):
+            body += f"        headers:\n          Authorization: !!js \"'Bearer ' + process.env.{token}\"\n"
+    sync_block(path, body)
+
+
+def sync(agents):
+    cache = {}
+    for agent, options in agents.items():
+        if not shutil.which(agent):
+            raise ValueError(f"agents.{agent}: {agent} not installed")
+        home = HOMES[agent]
+        home.mkdir(parents=True, exist_ok=True)
+        native = {}
+        skills = []
+        for name, plugin in options["plugins"].items():
+            if name not in cache:
+                cache[name] = package(**plugin)
+            source, spec = cache[name]
+            if spec:
+                link(ROOT / "bin/openspec", spec / "node_modules/.bin/openspec")
+                skills.append(spec)
+            elif agent == "codex" and (source / ".codex-plugin/plugin.json").is_file():
+                native[name] = source
+            elif agent == "opencode" and (source / ".opencode/plugins").is_dir():
+                native[name] = str(source / ".opencode/plugins")
+            elif agent == "opencode" and plugin["source"].startswith("npm:"):
+                native[name] = plugin["source"][4:] + "@" + plugin["version"]
+            elif agent == "pi" and "pi" in load(source / "package.json"):
+                native[name] = str(source)
+            else:
+                skills.append(source)
+        sync_skills(home, skills)
+        if agent == "dsh":
+            sync_dsh(home, options["mcp"])
+            continue
+        servers = {key: mcp(agent, item) for key, item in options["mcp"].items()}
+        if agent == "codex":
+            codex_plugins(home, native)
+            body = ""
+            for key, server in servers.items():
+                body += f"[mcp_servers.{key}]\n"
+                for field, value in server.items():
+                    body += f"{field} = {json.dumps(value, ensure_ascii=False)}\n"
+            sync_block(home / "config.toml", body)
+        elif agent == "opencode":
+            overlay = {}
+            if native:
+                overlay["plugins"] = list(native.values())
+            if servers:
+                overlay["mcp"] = dict(servers=servers)
+            save(ROOT / "opencode.json", overlay)
+        elif agent == "pi":
+            sync_pi(home, list(native.values()), servers)
+
+
+if __name__ == "__main__":
+    try:
+        os.umask(0o077)
+        ROOT.mkdir(parents=True, exist_ok=True)
+        lock = os.open(ROOT, os.O_DIRECTORY)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        sync(json.load(sys.stdin))
+    except (OSError, ValueError, sp.SubprocessError) as error:
+        sys.exit(f"herdr-box: {error}")

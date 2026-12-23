@@ -23,3 +23,34 @@ codex = "npm install -g @openai/codex"
 opencode = "npm install -g @opencode/cli@2 && npm cache clean --force"
 dsh = "npm install -g @deepseek-ai/dsh@0.3.0-rc.4 && npm cache clean --force"
 pi = "npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.11.0 && npm cache clean --force"
+
+# Extensions are installed inside the running container and cached per profile.
+[plugins.ponytail]
+source = "github:DietrichGebert/ponytail"
+version = "5.4.0"
+
+[plugins.openspec]
+source = "npm:@fission-ai/openspec"
+version = "2.3.0"
+
+# Define a server, then add its name to an agent's mcp list.
+# [mcp.local]
+# command = ["node", "/workspace/server.js"]
+# [mcp.docs]
+# url = "https://example.com/mcp"
+
+[agents.codex]
+plugins = ["ponytail", "openspec"]
+mcp = []
+
+[agents.opencode]
+plugins = ["ponytail", "openspec"]
+mcp = []
+
+[agents.pi]
+plugins = ["ponytail", "openspec"]
+mcp = []
+
+[agents.dsh]
+plugins = ["ponytail", "openspec"]
+mcp = []

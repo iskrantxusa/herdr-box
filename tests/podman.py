@@ -109,7 +109,7 @@ def main():
         sentinel = base / "outside"
         sentinel.touch()
         config = base / "config.toml"
-        example = (ROOT / "config.example.toml").read_text()
+        example = (ROOT / "config.example.toml").read_text().split("[plugins.")[0]
         profile = base / "profile"
         (profile / "herdr").mkdir(parents=True)
         (profile / "herdr/config.toml").write_text("onboarding = false\n")
