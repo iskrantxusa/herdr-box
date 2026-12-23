@@ -120,9 +120,33 @@ proxy = "socks5://127.0.0.1:3128"
 direct_allow = []
 clipboard = "manual"
 command = ["herdr"]
+shell = "bash"
+packages = []
 ```
 
 Add tools under `[install]`, for example `jq = "apt-get update && apt-get install -y jq"`. Recipes run in declaration order. Changing them selects a new image. Pin package versions in the recipes if you need repeatable builds.
+
+### Shell and extra software
+
+New Herdr panes use Bash by default. Set `shell = "zsh"` above `[install]` to install Zsh and select it through `SHELL`. An explicit Herdr `default_shell` takes precedence. Keep `command = ["herdr"]` to start the multiplexer.
+
+Use `packages` for Debian packages. Use `[install_user]` for scripts that write files under `~`. For example, edit the existing top-level keys and add the user table after your system recipes.
+
+```toml
+shell = "zsh"
+packages = ["fzf", "unzip"]
+
+[install_user]
+tools = "mkdir -p ~/.local/bin"
+shortcuts = '''
+cd ~
+echo 'alias ll="ls -alF"' >> .zshrc
+'''
+```
+
+The [example config](config.example.toml) includes optional recipes for [simple-sexy-zsh](https://github.com/iskrantxusa/simple-sexy-zsh) and [snippets-fzf](https://github.com/iskrantxusa/snippets-fzf.sh). Replace the empty package list, select Zsh and uncomment the entire `[install_user]` example. The selected Starship theme and snippets file persist in the mounted profile. Select a Nerd Font in your **host terminal** for prompt icons.
+
+Podman runs `[install]` as root, installs extra packages, then runs each user recipe in a separate Bash process as `node` in `/home/node` with `-e` and `pipefail`. Keep related commands in one multiline string. Build steps use Podman networking outside the runtime gateway, with no project or profile mounted. At runtime the profile hides files built under `~/.config`. Only run trusted installers and keep secrets out of recipes. Pin remote sources for reproducible builds.
 
 ### Upgrading an existing profile
 

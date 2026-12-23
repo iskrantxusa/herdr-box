@@ -5,6 +5,9 @@ proxy = "socks5://127.0.0.1:3128"
 direct_allow = [] # Example: ["git.intra:22", "192.168.10.8:443", "[fd00::8]:443"]
 clipboard = "manual" # manual, shared or off
 command = ["herdr"]
+shell = "bash" # bash or zsh
+packages = [] # Extra Debian packages. For the Zsh example use the list below.
+# packages = ["ca-certificates", "curl", "fontconfig", "fzf", "git", "unzip", "zsh-autosuggestions", "zsh-syntax-highlighting"]
 
 # Commands run in the build container in declaration order.
 [install]
@@ -23,6 +26,19 @@ codex = "npm install -g @openai/codex"
 opencode = "npm install -g @opencode/cli@2 && npm cache clean --force"
 dsh = "npm install -g @deepseek-ai/dsh@0.3.0-rc.4 && npm cache clean --force"
 pi = "npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.11.0 && npm cache clean --force"
+
+# Optional user tools. Set shell = "zsh" and use the packages list above.
+# [install_user]
+# sexy_zsh = '''
+# git clone --depth 1 https://github.com/iskrantxusa/simple-sexy-zsh.git ~/simple-sexy-zsh
+# cd ~/simple-sexy-zsh
+# SIMPLE_SEXY_ZSH_SET_DEFAULT_SHELL=no ./install.sh
+# echo 'if [[ ! -e ~/.config/starship.toml && ! -L ~/.config/starship.toml ]]; then ln -s ~/simple-sexy-zsh/themes/everforest-dark-hard.toml ~/.config/starship.toml; fi' >> ~/.zshenv
+# '''
+# snippets = '''
+# curl -fsSL https://github.com/iskrantxusa/snippets-fzf.sh/raw/refs/heads/master/snippets-fzf.sh | bash
+# ln -s ~/.config/_snippets.txt ~/_snippets.txt
+# '''
 
 # Extensions are installed inside the running container and cached per profile.
 [plugins.ponytail]

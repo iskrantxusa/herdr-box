@@ -13,6 +13,21 @@ DEFAULT = tomllib.loads((ROOT / "config.example.toml").read_text())
 
 
 class LauncherTest(unittest.TestCase):
+    def test_shell_and_user_install(self):
+        build = box["containerfile"]
+        self.assertEqual(build(DEFAULT), build(dict(install=DEFAULT["install"])))
+        config = dict(DEFAULT, shell="zsh", packages=["fzf"],
+                      install_user={"one": "cd ~\necho ok | cat", "two": "pwd"})
+        recipe = build(config)
+        self.assertLess(recipe.index("fzf zsh"), recipe.index("USER node"))
+        self.assertIn("WORKDIR /home/node", recipe)
+        self.assertIn('"/bin/bash", "-eo", "pipefail", "-c"', recipe)
+        self.assertLess(recipe.index("cd ~\\necho ok"), recipe.index('"pwd"'))
+        for bad in (dict(shell="fish"), dict(packages=["x;id"]), dict(packages=["--help"]),
+                    dict(install_user={"bad": ""})):
+            with self.assertRaises(ValueError):
+                build(dict(DEFAULT, **bad))
+
     def test_gateway_tail(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "gateway.log"

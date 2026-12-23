@@ -153,14 +153,33 @@ def gateway(config, netns, interfaces):
 
 
 def containerfile(config):
+    shell = config.get("shell", "bash")
+    if shell not in ("bash", "zsh"):
+        raise ValueError("shell: допустимы bash и zsh")
+    packages = strings(config.get("packages", []), "packages")
+    if not all(re.fullmatch(r"[a-z0-9][a-z0-9+.-]*", pkg) for pkg in packages):
+        raise ValueError("packages: ожидаются имена пакетов apt")
+    if shell == "zsh" and "zsh" not in packages:
+        packages = [*packages, "zsh"]
     recipes = config["install"]
     if not isinstance(recipes, dict) or not all(isinstance(s, str) and s.strip() for s in recipes.values()):
         raise ValueError("install: ожидается таблица команд")
     # JSON exec-form keeps multi-line shell recipes inside a single RUN.
     steps = "".join("RUN " + json.dumps(["/bin/sh", "-ec", s]) + "\n" for s in recipes.values())
-    return (BASE + steps
-            + "RUN apt-get update && apt-get install -y --no-install-recommends xvfb xclip python3-xlib"
-              " && rm -rf /var/lib/apt/lists/*\n")
+    result = (BASE + steps
+              + "RUN apt-get update && apt-get install -y --no-install-recommends xvfb xclip python3-xlib"
+                " && rm -rf /var/lib/apt/lists/*\n")
+    if packages:
+        result += ("RUN apt-get update && apt-get install -y --no-install-recommends "
+                   + " ".join(packages) + " && rm -rf /var/lib/apt/lists/*\n")
+    user = config.get("install_user", {})
+    if not isinstance(user, dict) or not all(isinstance(s, str) and s.strip() for s in user.values()):
+        raise ValueError("install_user: ожидается таблица команд")
+    if user:
+        result += "USER node\nWORKDIR /home/node\nENV HOME=/home/node PATH=/home/node/.local/bin:${PATH}\n"
+        for script in user.values():
+            result += "RUN " + json.dumps(["/bin/bash", "-eo", "pipefail", "-c", script]) + "\n"
+    return result
 
 
 def image(config, directory, rebuild):
@@ -394,7 +413,7 @@ def extensions(config):
     return result, sorted(secrets)
 
 
-def session(args, directory, tag, project, profile, herdr, policy, command, clipboard, addons):
+def session(args, directory, tag, project, profile, herdr, policy, command, clipboard, addons, shell):
     bridge = clipboard != "off" and sys.stdin.isatty() and bool(os.environ.get("DISPLAY"))
     name = "herdr-box-" + uuid.uuid4().hex
     resolver = directory / "resolv.conf"
@@ -412,7 +431,8 @@ def session(args, directory, tag, project, profile, herdr, policy, command, clip
                 "--mount", mount(project, "/workspace"), "--mount", mount(profile, HOME + "/.config"),
                 "--mount", mount(herdr, HOME + "/.config/herdr"),
                 "--mount", mount(resolver, "/etc/resolv.conf") + ",ro",
-                "-w", "/workspace", "-e", "HOME=" + HOME, "-e", "CODEX_HOME=" + HOME + "/.config/codex",
+                "-e", "SHELL=/bin/" + shell, "-w", "/workspace", "-e", "HOME=" + HOME,
+                "-e", "CODEX_HOME=" + HOME + "/.config/codex",
                 "-e", "DSH_HOME=" + HOME + "/.config/dsh",
                 "-e", "PI_CODING_AGENT_DIR=" + HOME + "/.config/pi/agent",
                 "-e", "XDG_DATA_HOME=" + HOME + "/.config/data", "--entrypoint=/bin/sh",
@@ -568,7 +588,8 @@ def launch(args):
                 raise RuntimeError(f"Herdr уже запущен для {project} с этим профилем") from None
             herdr = init_herdr(state, profile)
             tag = image(config, directory, False)
-            return session(args, directory, tag, project, profile, herdr, policy, command, clipboard, addons)
+            return session(args, directory, tag, project, profile, herdr, policy, command, clipboard, addons,
+                           config.get("shell", "bash"))
 
 
 if __name__ == "__main__":

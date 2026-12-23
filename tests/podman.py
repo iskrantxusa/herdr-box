@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = """
 set -eu
 test "$(pwd)" = /workspace
+test "$SHELL" = /bin/bash
 test "$(id -u)" = 1000
 test -e /sys/class/net/herdr0
 test ! -e "$1"
