@@ -6,7 +6,7 @@ direct_allow = [] # Example: ["git.intra:22", "192.168.10.8:443", "[fd00::8]:443
 clipboard = "manual" # manual, shared or off
 command = ["herdr"]
 shell = "bash" # bash or zsh
-packages = [] # Extra Debian packages. For the Zsh example use the list below.
+packages = [] # For the optional Zsh setup, replace this line with the uncommented list below.
 # packages = ["ca-certificates", "curl", "fontconfig", "fzf", "git", "unzip", "zsh-autosuggestions", "zsh-syntax-highlighting"]
 
 # Commands run in the build container in declaration order.
@@ -27,7 +27,8 @@ opencode = "npm install -g @opencode/cli@2 && npm cache clean --force"
 dsh = "npm install -g @deepseek-ai/dsh@0.3.0-rc.4 && npm cache clean --force"
 pi = "npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.11.0 && npm cache clean --force"
 
-# Optional user tools. Set shell = "zsh" and use the packages list above.
+# Optional examples only. Both repositories are disabled by default.
+# To enable both, select Zsh, use the package list above and uncomment the entire block.
 # [install_user]
 # sexy_zsh = '''
 # git clone --depth 1 https://github.com/iskrantxusa/simple-sexy-zsh.git ~/simple-sexy-zsh

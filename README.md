@@ -4,7 +4,7 @@
 
 **Run a team of coding agents from a single project directory on Linux.**
 
-[Install](#install) · [First session](#first-session) · [Commands](#commands) · [Configuration](#configuration) · [Plugins & MCP](#plugins-skills-and-mcp) · [Networking](#networking) · [Clipboard](#clipboard) · [Tests](#tests)
+[Install](#install) · [First session](#first-session) · [Commands](#commands) · [Configuration](#configuration) · [Shell](#shell-and-extra-software) · [Plugins & MCP](#plugins-skills-and-mcp) · [Networking](#networking) · [Clipboard](#clipboard) · [Tests](#tests)
 
 </div>
 
@@ -128,7 +128,9 @@ Add tools under `[install]`, for example `jq = "apt-get update && apt-get instal
 
 ### Shell and extra software
 
-New Herdr panes use Bash by default. Set `shell = "zsh"` above `[install]` to install Zsh and select it through `SHELL`. An explicit Herdr `default_shell` takes precedence. Keep `command = ["herdr"]` to start the multiplexer.
+**Fresh installs use Bash.** The default build skips both `simple-sexy-zsh` and `snippets-fzf.sh`. Updating herdr-box preserves your existing shell and install recipes.
+
+For plain Zsh, set `shell = "zsh"` above `[install]` to install Zsh and select it through `SHELL`. An explicit Herdr `default_shell` takes precedence. Keep `command = ["herdr"]` to start the multiplexer.
 
 Use `packages` for Debian packages. Use `[install_user]` for scripts that write files under `~`. For example, edit the existing top-level keys and add the user table after your system recipes.
 
@@ -144,7 +146,18 @@ echo 'alias ll="ls -alF"' >> .zshrc
 '''
 ```
 
-The [example config](config.example.toml) includes optional recipes for [simple-sexy-zsh](https://github.com/iskrantxusa/simple-sexy-zsh) and [snippets-fzf](https://github.com/iskrantxusa/snippets-fzf.sh). Replace the empty package list, select Zsh and uncomment the entire `[install_user]` example. The selected Starship theme and snippets file persist in the mounted profile. Select a Nerd Font in your **host terminal** for prompt icons.
+#### Enable the optional Zsh setup
+
+The [example config](config.example.toml) has commented recipes for [simple-sexy-zsh](https://github.com/iskrantxusa/simple-sexy-zsh) and [snippets-fzf.sh](https://github.com/iskrantxusa/snippets-fzf.sh). To enable both, edit `~/.config/herdr-box/config.toml` on the host.
+
+1. Set `shell = "zsh"` above `[install]`.
+2. Replace `packages = []` with the full package list from the comment below it. Keep only one active `packages` key.
+3. Uncomment the block from `[install_user]` through the closing triple quotes of `snippets`. If you already have that table, add only the two recipes. Run `sexy_zsh` first so Zsh loads the snippets key bindings.
+4. Save your work and run `herdr-box restart` from the project directory. If you also updated the launcher, use `herdr-box stop && herdr-box` instead. The next launch builds the new image automatically.
+
+In a new pane, run `echo "$0"` to check the shell and `ssz-theme list` to see available themes. Press **Ctrl+R** to search snippets. The example stores the theme selection in `<profile>/starship.toml` and snippets in `<profile>/_snippets.txt`. Select a Nerd Font in your **host terminal** for prompt icons.
+
+#### How installation works
 
 Podman runs `[install]` as root, installs extra packages, then runs each user recipe in a separate Bash process as `node` in `/home/node` with `-e` and `pipefail`. Keep related commands in one multiline string. Build steps use Podman networking outside the runtime gateway, with no project or profile mounted. At runtime the profile hides files built under `~/.config`. Only run trusted installers and keep secrets out of recipes. Pin remote sources for reproducible builds.
 
