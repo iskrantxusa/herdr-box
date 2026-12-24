@@ -10,7 +10,8 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 box = runpy.run_path(str(ROOT / "herdr-box"))
 ext = runpy.run_path(str(ROOT / "herdr-extensions"))
-DEFAULT = tomllib.loads((ROOT / "config.example.toml").read_text())
+installer = runpy.run_path(str(ROOT / "install.py"))
+ENABLED = tomllib.loads(installer["initial_config"](["ponytail", "openspec"]))
 
 
 class ExtensionTest(unittest.TestCase):
@@ -20,20 +21,20 @@ class ExtensionTest(unittest.TestCase):
         base = Path(tmp.name)
         self.root = base / "herdr-box"
         self.root.mkdir()
-        self.homes = {name: base / name for name in DEFAULT["agents"]}
+        self.homes = {name: base / name for name in ENABLED["agents"]}
         self.enterContext(patch.dict(ext["sync"].__globals__, ROOT=self.root, HOMES=self.homes))
 
     def test_selection_and_validation(self):
         self.assertEqual(box["extensions"]({}), ({}, []))
-        agents, env = box["extensions"](DEFAULT)
+        agents, env = box["extensions"](ENABLED)
         self.assertEqual(env, [])
         self.assertEqual(set(agents), {"codex", "pi", "opencode", "dsh"})
         for options in agents.values():
-            self.assertEqual(options["plugins"], DEFAULT["plugins"])
+            self.assertEqual(options["plugins"], ENABLED["plugins"])
             self.assertEqual(options["mcp"], {})
-        self.assertEqual(box["containerfile"](DEFAULT), box["containerfile"](dict(DEFAULT, agents={})))
+        self.assertEqual(box["containerfile"](ENABLED), box["containerfile"](dict(ENABLED, agents={})))
         for config in (dict(agents={"other": {}}), dict(agents={"codex": {"plugins": ["missing"]}}),
-                       dict(DEFAULT, plugins={"ponytail": {"source": "github:../test", "version": "1"}})):
+                       dict(ENABLED, plugins={"ponytail": {"source": "github:../test", "version": "1"}})):
             with self.assertRaises(ValueError):
                 box["extensions"](config)
         for item in ({}, {"command": []}, {"url": "file:///tmp/x"}, {"command": ["x"], "url": "https://x"},

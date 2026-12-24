@@ -35,6 +35,8 @@ curl -fsSL https://raw.githubusercontent.com/iskrantxusa/herdr-box/main/install.
 
 [Review the bootstrap script](install.sh) and [Python installer](install.py) before running them. The command downloads the current `main` archive, installs the launcher and its clipboard and extension helpers in `~/.local/bin`, and puts that directory on the current shell’s search path. To keep it there, add the `export` command to your shell profile.
 
+When creating a config, the installer asks separately about [Ponytail and OpenSpec](#plugins-skills-and-mcp). Each prompt has its own **60-second timeout**. Type `y` or `yes` and press Enter to enable that plugin for all four agents. Press Enter to skip it. A timeout leaves that plugin commented out. Without an interactive terminal, both prompts are skipped and both plugins stay disabled.
+
 The installer reuses a compatible sing-box 1.14.x with gVisor or downloads sing-box 1.14.8 and verifies its SHA-256 checksum. Automatic gateway downloads support x86-64 and ARM64. Run the same command to update. Existing configuration is preserved. From a local checkout, run `./install.py`.
 
 ### Prerequisites
@@ -65,7 +67,7 @@ cd ~/projects/my-app
 herdr-box
 ```
 
-The first launch builds the image using Podman’s build network. Once the runtime gateway is ready, the container downloads [Ponytail and OpenSpec](#plugins-skills-and-mcp) through your proxy or tunnel. Open a shell pane in Herdr and run `pwd` to see `/workspace`. Use the agent’s supported device sign-in or API key flow inside the container.
+The first launch builds the image using Podman’s build network. Once the runtime gateway is ready, the container downloads any plugins you selected through your proxy or tunnel. Open a shell pane in Herdr and run `pwd` to see `/workspace`. Use the agent’s supported device sign-in or API key flow inside the container.
 
 | Agent | Run in a Herdr pane |
 | --- | --- |
@@ -203,7 +205,7 @@ DSH stores its settings in `<profile>/dsh` and Pi uses `<profile>/pi/agent`.
 
 ### Plugins, skills and MCP
 
-Define each source once, then select it by name for each agent. New installations include [Ponytail](https://github.com/DietrichGebert/ponytail) and [OpenSpec](https://github.com/Fission-AI/OpenSpec) for all four agents. MCP starts with no servers. To opt in on an existing installation, copy the `[plugins.*]` and `[agents.*]` tables from [config.example.toml](config.example.toml). Stop and launch existing sessions once after updating the launcher.
+[Ponytail](https://github.com/DietrichGebert/ponytail) and [OpenSpec](https://github.com/Fission-AI/OpenSpec) are optional. The installer asks only when creating a new config. Updates preserve your choices. MCP starts with no servers.
 
 | Agent | Ponytail | OpenSpec | MCP configuration |
 | --- | --- | --- | --- |
@@ -214,7 +216,9 @@ Define each source once, then select it by name for each agent. New installation
 
 #### Choose plugins per agent
 
-These entries from the default config show how GitHub and npm sources map to an agent. Edit existing tables in place. TOML rejects duplicate table headers.
+To enable a plugin later, uncomment its `[plugins.*]` table, including `source` and `version`. Uncomment the desired `[agents.*]` tables and keep only enabled names in each `plugins` list. If the tables are missing, copy them from [config.example.toml](config.example.toml). Edit existing tables in place. TOML rejects duplicate table headers.
+
+This example enables both plugins for Pi.
 
 ```toml
 [plugins.ponytail]
@@ -236,11 +240,11 @@ Numeric GitHub versions select tags with a `v` prefix. Other tags are used verba
 
 #### Connect MCP servers
 
-To give Codex two servers, edit its existing table and add the server definitions. Use commands and addresses reachable **inside the container**.
+To give Codex two servers, enable its agent table and add the server definitions. Keep your existing `plugins` list if you already use plugins. Use commands and addresses reachable **inside the container**.
 
 ```toml
 [agents.codex]
-plugins = ["ponytail", "openspec"]
+plugins = []
 mcp = ["local", "docs"]
 
 [mcp.local]

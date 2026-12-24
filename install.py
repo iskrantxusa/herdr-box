@@ -1,15 +1,18 @@
 #!/usr/bin/python3 -I
 """Install herdr-box and its sing-box gateway for the current Linux user."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import platform
 import re
+import select
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+import termios
 
 ROOT = Path(__file__).resolve().parent
 VERSION = "1.14.8"
@@ -51,6 +54,46 @@ def download_gateway(stage):
     return binary
 
 
+def choose_plugins():
+    selected = []
+    if not sys.stderr.isatty():
+        return selected
+    try:
+        # With curl | sh, stdin carries the bootstrap script.
+        with open("/dev/tty", "rb", buffering=0) as tty:
+            if os.tcgetpgrp(tty.fileno()) != os.getpgrp():
+                return selected
+            for name in ("Ponytail", "OpenSpec"):
+                print(f"Enable {name} for all four agents on first launch? [y/N] (60s) ",
+                      end="", file=sys.stderr, flush=True)
+                if not select.select([tty], [], [], 60)[0]:
+                    termios.tcflush(tty, termios.TCIFLUSH)
+                    print("\nTimed out, skipping " + name, file=sys.stderr)
+                    continue
+                answer = tty.read(4096).decode(errors="replace").strip().lower()
+                if answer in ("y", "yes", "д", "да"):
+                    selected.append(name.lower())
+    except (OSError, termios.error):
+        # The controlling terminal may be absent or disconnected.
+        pass
+    return selected
+
+
+def initial_config(selected):
+    template = (ROOT / "config.example.toml").read_text()
+    if not selected:
+        return template
+    sources = {f"# [plugins.{name}]" for name in selected}
+    blocks = template.split("\n\n")
+    for i, block in enumerate(blocks):
+        if block.startswith("# [agents."):
+            block = re.sub(r"^# plugins = .*$", "# plugins = " + json.dumps(selected), block, flags=re.M)
+        elif block.partition("\n")[0] not in sources:
+            continue
+        blocks[i] = re.sub(r"^# ", "", block, flags=re.M)
+    return "\n\n".join(blocks)
+
+
 def install(bindir, config):
     bindir.mkdir(parents=True, exist_ok=True)
     local = bindir / "sing-box"
@@ -70,9 +113,10 @@ def install(bindir, config):
             binary.replace(bindir / name)
     config.parent.mkdir(parents=True, exist_ok=True)
     if not config.is_file():
+        contents = initial_config(choose_plugins())
         # Publish a complete, private config without overwriting a concurrent install.
         with tempfile.NamedTemporaryFile(dir=config.parent) as tmp:
-            tmp.write((ROOT / "config.example.toml").read_bytes())
+            tmp.write(contents.encode())
             tmp.flush()
             try:
                 os.link(tmp.name, config)
