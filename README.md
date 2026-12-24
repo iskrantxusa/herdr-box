@@ -4,7 +4,7 @@
 
 **Run a team of coding agents from a single project directory on Linux.**
 
-[Install](#install) · [First session](#first-session) · [Commands](#commands) · [Configuration](#configuration) · [Shell](#shell-and-extra-software) · [Plugins & MCP](#plugins-skills-and-mcp) · [Networking](#networking) · [Clipboard](#clipboard) · [Tests](#tests)
+[Install](#install) · [First session](#first-session) · [Commands](#commands) · [Configuration](#configuration) · [Shell](#shell-and-extra-software) · [Interactive setup](#interactive-profile-setup) · [Plugins & MCP](#plugins-skills-and-mcp) · [Networking](#networking) · [Clipboard](#clipboard) · [Tests](#tests)
 
 </div>
 
@@ -95,15 +95,15 @@ Use a second host terminal for session management. Save agent work before stoppi
 | `herdr-box stop` | Ask the current project’s Herdr server to shut down |
 | `herdr-box restart --all` | Restart all managed sessions for this user |
 | `herdr-box stop --all` | Stop all managed sessions for this user |
-| `herdr-box build` | Rebuild the image from the configured recipes |
+| `herdr-box build` | Build the image using Podman’s layer cache. Profile setup runs on launch |
 
 Without `--all`, the current directory and selected profile identify the session. Pass the same `--config` if you use a custom profile. A second launch of the same pair is blocked. Different projects can run concurrently.
 
-The launcher waits up to 10 seconds for a graceful shutdown. A timeout is reported without forcing the container down. A restart acknowledgment means the replacement container was created. Check its terminal for application startup errors. Run management commands from the same project directory on the host.
+The launcher waits up to 10 seconds for a graceful shutdown. A timeout leaves the container running. The `restart` command waits up to 90 seconds for a reply. If a build or setup takes longer, check the original terminal for progress and prompts before retrying.
 
 | What changed | How to apply it |
 | --- | --- |
-| Plugin versions, MCP lists or other config settings | `herdr-box restart` reloads the config in the original terminal |
+| Plugin versions, MCP lists, `[setup]` recipes or other config settings | `herdr-box restart` reloads the config. Answer any prompts in the original terminal |
 | Launcher update or a newly exported MCP secret | Save your work, then run `herdr-box stop && herdr-box` in the shell with the new environment |
 | Network selected with `--network` | Stop the session and launch it with the new flag |
 
@@ -124,15 +124,26 @@ shell = "bash"
 packages = []
 ```
 
-Add tools under `[install]`, for example `jq = "apt-get update && apt-get install -y jq"`. Recipes run in declaration order. Changing them selects a new image. Pin package versions in the recipes if you need repeatable builds.
-
 ### Shell and extra software
 
 **Fresh installs use Bash.** The default build skips both `simple-sexy-zsh` and `snippets-fzf.sh`. Updating herdr-box preserves your existing shell and install recipes.
 
 For plain Zsh, set `shell = "zsh"` above `[install]` to install Zsh and select it through `SHELL`. An explicit Herdr `default_shell` takes precedence. Keep `command = ["herdr"]` to start the multiplexer.
 
-Use `packages` for Debian packages. Use `[install_user]` for scripts that write files under `~`. For example, edit the existing top-level keys and add the user table after your system recipes.
+Choose where to install a tool based on what its installer needs. The launcher runs these stages in order.
+
+| Setting | When and how it runs | Use it for |
+| --- | --- | --- |
+| `[install]` | Image build, root, `/bin/sh` | System tools and global npm packages |
+| `packages` | Image build, root, apt | Extra Debian packages such as `fzf` or `jq` |
+| `[install_user]` | Image build, `node`, Bash | Unattended installs under `~`, shell files and cloned repositories |
+| `[setup]` | Container startup, `node`, Bash, once per profile and recipe version | Interactive installers and files in `~/.config` |
+
+Build steps use Podman networking outside the runtime gateway. They have no project, profile or interactive terminal. **The profile hides anything built under `~/.config`.** Put binaries in the image and create their profile settings in [interactive setup](#interactive-profile-setup).
+
+Each `[install_user]` and `[setup]` recipe starts in `/home/node` in a separate Bash process with `-e` and `pipefail`, even when the pane shell is Zsh. Keep related commands in one multiline string. Changing a build recipe selects a new image on the next launch. Pin remote sources for reproducible builds.
+
+For example, edit the existing top-level keys and add the user table after your system recipes.
 
 ```toml
 shell = "zsh"
@@ -157,9 +168,60 @@ The [example config](config.example.toml) has commented recipes for [simple-sexy
 
 In a new pane, run `echo "$0"` to check the shell and `ssz-theme list` to see available themes. Press **Ctrl+R** to search snippets. The example stores the theme selection in `<profile>/starship.toml` and snippets in `<profile>/_snippets.txt`. Select a Nerd Font in your **host terminal** for prompt icons.
 
-#### How installation works
+### Interactive profile setup
 
-Podman runs `[install]` as root, installs extra packages, then runs each user recipe in a separate Bash process as `node` in `/home/node` with `-e` and `pipefail`. Keep related commands in one multiline string. Build steps use Podman networking outside the runtime gateway, with no project or profile mounted. At runtime the profile hides files built under `~/.config`. Only run trusted installers and keep secrets out of recipes. Pin remote sources for reproducible builds.
+Add `[setup]` to the host config and start `herdr-box` from a terminal. After the gateway and agent extensions are ready, the launcher runs the recipes in declaration order before opening Herdr. For example, ask once for the initial branch name for new Git repositories.
+
+```toml
+[setup]
+git-defaults = '''
+read -rp "Initial Git branch [main]: " branch
+mkdir -p ~/.config/git
+git config --file ~/.config/git/config init.defaultBranch "${branch:-main}"
+'''
+```
+
+Check the result in a pane with `git config --get init.defaultBranch`. For unattended launches, use a noninteractive installer option such as `--yes` if the tool supports it.
+
+- **Reuse.** Projects sharing a profile run setup one at a time. Each successful recipe is tracked by name and script content. Names accept 1–64 ASCII letters, digits, underscores or hyphens.
+- **Rerun.** Edit the script or delete its marker on the host, for example `<profile>/herdr-box/setup-git-defaults`. The next launch runs it without rebuilding the image. Rebuilding the image alone keeps the marker.
+- **Recovery.** A failed recipe stops startup. Fix the problem and run `herdr-box` again. The failed recipe starts from the beginning, so make it safe to repeat. Removing a recipe leaves the files it created in the profile.
+
+> [!WARNING]
+> Setup scripts have write access to the project and profile and use the runtime proxy or tunnel. Review scripts before enabling them and keep secrets out of recipes. Save persistent user files in `~/.config` or `$XDG_DATA_HOME` (`~/.config/data`). Changes elsewhere in the container home disappear on exit.
+
+<details>
+<summary>Example: Neovim with language servers on Linux x86-64</summary>
+
+This optional [neovim-code](https://github.com/iskrantxusa/neovim-code/tree/2351a3837a0114deecef2dac96fd18272626b0f5) recipe installs Neovim in the image and downloads plugins and language servers into the profile on first launch. Back up any existing Neovim configuration first. The installer moves an existing configuration aside and creates a link to the checkout in the image.
+
+Merge the packages into the existing top-level list. Add each recipe to its matching table, creating the table only if missing. Keep the existing `[install]` recipes.
+
+```toml
+packages = ["ca-certificates", "curl", "fzf", "unzip", "pipx", "shellcheck", "yamllint", "ansible-core", "ansible-lint"]
+
+[install_user]
+neovim-code = '''
+curl -fsSL --retry 3 https://github.com/neovim/neovim/releases/download/v0.11.5/nvim-linux-x86_64.tar.gz -o nvim.tar.gz
+echo 'b2f91117be5b5ea39edd7297156dc2a4a8df4add6c95a90809a8df19e7ab6f52  nvim.tar.gz' | sha256sum -c -
+tar -xzf nvim.tar.gz
+rm nvim.tar.gz
+mkdir -p ~/.local/bin
+ln -s ~/nvim-linux-x86_64/bin/nvim ~/.local/bin/nvim
+git clone --no-checkout https://github.com/iskrantxusa/neovim-code.git ~/neovim-code
+git -C ~/neovim-code checkout --detach 2351a3837a0114deecef2dac96fd18272626b0f5
+'''
+
+[setup]
+neovim-code = '''
+cd ~/neovim-code
+./install.sh --yes
+'''
+```
+
+Remove `--yes` to confirm installation interactively. In a Herdr pane, run `~/neovim-code/install.sh --check` or open `nvim` and run `:DevOpsHealth`. The recipe includes the Terraform language server. The Terraform CLI is optional.
+
+</details>
 
 ### Upgrading an existing profile
 
@@ -239,7 +301,7 @@ Run `herdr-box restart` from the project directory on the host after editing the
 | Pi | `pi list` | `pi mcp list` |
 | DSH | `ls "$DSH_HOME/skills"` | `dsh headless --dump-config` |
 
-OpenCode can take a few seconds to populate its lists. DSH shows configuration only. Run `openspec --version` to check the CLI. Setup leaves your project untouched. Run `openspec init` only if you want to initialize the project.
+OpenCode can take a few seconds to populate its lists. DSH shows configuration only. Run `openspec --version` to check the CLI. Extension sync leaves your project untouched. Run `openspec init` only if you want to initialize the project.
 
 - **Updates** use the cached package until you change its source or version. Projects sharing a profile share these settings and run setup one at a time.
 - **Removal** requires keeping the agent table and setting `plugins = []` and `mcp = []`. Omitting the table skips synchronization for that agent. Keep manual settings outside managed sections and use distinct MCP names.
@@ -252,6 +314,7 @@ OpenCode can take a few seconds to populate its lists. DSH shows configuration o
 | Project edits | The directory where you launched herdr-box |
 | Agent credentials, settings and history | The configured `profile`, shared across projects that select it |
 | Downloaded extension packages | `<profile>/herdr-box/packages` |
+| Successful setup markers | `<profile>/herdr-box/setup-<name>` |
 | Herdr layout, config and server sockets | `~/.local/state/herdr-box/projects/<id>/herdr` (respects `XDG_STATE_HOME`) |
 
 The project ID uses the resolved project and profile paths. On first launch, only `herdr/config.toml` is copied from the shared profile into the project’s Herdr state. Closing the terminal removes the container. Files outside persistent mounts are disposable.
@@ -293,7 +356,7 @@ direct_allow = ["git.internal.example:22", "192.168.10.8:443", "[fd00::8]:443"]
 ```
 
 > [!WARNING]
-> A loopback exception exposes that **host port** to the agents. Direct exceptions bypass both modes and can still work during an outage. Image builds and installer downloads use host or build networking outside the runtime policy. Only use trusted recipes, Podman defaults and OCI hooks.
+> A loopback exception exposes that **host port** to the agents. Direct exceptions bypass both modes and can still work during an outage. Image builds and the host-side herdr-box installer use networking outside the runtime policy. Only use trusted recipes, Podman defaults and OCI hooks.
 
 ## Clipboard
 

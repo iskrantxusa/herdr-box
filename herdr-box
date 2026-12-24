@@ -413,7 +413,29 @@ def extensions(config):
     return result, sorted(secrets)
 
 
-def session(args, directory, tag, project, profile, herdr, policy, command, clipboard, addons, shell):
+# Run inside the guest. Keep stdin free for interactive programs and lock the shared profile.
+SETUP = """
+import fcntl, hashlib, json, os, pathlib, subprocess, sys
+root = pathlib.Path.home() / ".config/herdr-box"
+root.mkdir(mode=0o700, parents=True, exist_ok=True)
+lock = os.open(root, os.O_DIRECTORY)
+fcntl.flock(lock, fcntl.LOCK_EX)
+for name, script in json.loads(sys.argv[1]).items():
+    mark = root / ("setup-" + name)
+    digest = hashlib.sha256(script.encode()).hexdigest()
+    if mark.is_file() and mark.read_text() == digest:
+        continue
+    print("herdr-box: setup " + name, flush=True)
+    mark.unlink(missing_ok=True)
+    rc = subprocess.run(["/bin/bash", "-eo", "pipefail", "-c", script]).returncode
+    if rc:
+        sys.exit(f"herdr-box: setup {name} failed ({rc})")
+    with mark.open("x") as output:
+        output.write(digest)
+"""
+
+
+def session(args, directory, tag, project, profile, herdr, policy, command, clipboard, addons, config):
     bridge = clipboard != "off" and sys.stdin.isatty() and bool(os.environ.get("DISPLAY"))
     name = "herdr-box-" + uuid.uuid4().hex
     resolver = directory / "resolv.conf"
@@ -431,7 +453,7 @@ def session(args, directory, tag, project, profile, herdr, policy, command, clip
                 "--mount", mount(project, "/workspace"), "--mount", mount(profile, HOME + "/.config"),
                 "--mount", mount(herdr, HOME + "/.config/herdr"),
                 "--mount", mount(resolver, "/etc/resolv.conf") + ",ro",
-                "-e", "SHELL=/bin/" + shell, "-w", "/workspace", "-e", "HOME=" + HOME,
+                "-e", "SHELL=/bin/" + config.get("shell", "bash"), "-w", "/workspace", "-e", "HOME=" + HOME,
                 "-e", "CODEX_HOME=" + HOME + "/.config/codex",
                 "-e", "DSH_HOME=" + HOME + "/.config/dsh",
                 "-e", "PI_CODING_AGENT_DIR=" + HOME + "/.config/pi/agent",
@@ -479,6 +501,11 @@ def session(args, directory, tag, project, profile, herdr, policy, command, clip
             if "opencode" in agents:
                 extra_env.extend(["-e", "OPENCODE_CONFIG=" + HOME + "/.config/herdr-box/opencode.json"])
         tty = ["-it"] if sys.stdin.isatty() else ["-i"]
+        if config.get("setup"):
+            result = sp.run([*PODMAN, "exec", *tty, "-w", HOME, name, "/usr/bin/python3", "-I", "-c",
+                             SETUP, json.dumps(config["setup"])])
+            if result.returncode:
+                raise RuntimeError("Настройка не завершена. Повторите запуск herdr-box")
         launch = '''mkdir -p -m 700 -- "$CODEX_HOME" "$XDG_DATA_HOME" "$DSH_HOME" "$PI_CODING_AGENT_DIR"
 if command -v opencode >/dev/null; then
     mkdir -p -m 700 -- "${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
@@ -564,6 +591,12 @@ def settings(args):
     for program in (["podman"] if args.action == "build" else ["podman", "sing-box", "ip", "nsenter"]):
         if not shutil.which(program):
             raise ValueError(f"Не найдена программа: {program}")
+    recipes = config.get("setup", {})
+    if not isinstance(recipes, dict) or not all(
+        re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", key) and isinstance(value, str) and value.strip()
+        for key, value in recipes.items()
+    ):
+        raise ValueError("setup: ожидается таблица команд с именами из букв A-Z, a-z, цифр, _ и -")
     containerfile(config)
     interfaces = json.loads(sp.check_output(["ip", "-j", "address", "show"])) if args.action == "run" else None
     policy = gateway(config, "", interfaces)
@@ -589,7 +622,7 @@ def launch(args):
             herdr = init_herdr(state, profile)
             tag = image(config, directory, False)
             return session(args, directory, tag, project, profile, herdr, policy, command, clipboard, addons,
-                           config.get("shell", "bash"))
+                           config)
 
 
 if __name__ == "__main__":

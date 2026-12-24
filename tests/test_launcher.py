@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import runpy
@@ -13,6 +14,21 @@ DEFAULT = tomllib.loads((ROOT / "config.example.toml").read_text())
 
 
 class LauncherTest(unittest.TestCase):
+    def test_setup_retries_and_caches_success_per_profile(self):
+        recipes = {"prompt": 'read -r answer; test "$answer" = yes'}
+        self.assertEqual(box["containerfile"](DEFAULT), box["containerfile"](dict(DEFAULT, setup=recipes)))
+        with tempfile.TemporaryDirectory() as home:
+            def run(answer):
+                return sp.run(["/usr/bin/python3", "-I", "-c", box["SETUP"], json.dumps(recipes)],
+                              cwd=home, env=dict(os.environ, HOME=home), input=answer + "\n",
+                              text=True, capture_output=True)
+
+            self.assertNotEqual(run("no").returncode, 0)
+            self.assertIn("setup prompt", run("yes").stdout)
+            self.assertEqual(run("no").returncode, 0)
+            recipes["prompt"] = "false | true"
+            self.assertNotEqual(run("yes").returncode, 0)
+
     def test_shell_and_user_install(self):
         build = box["containerfile"]
         self.assertEqual(build(DEFAULT), build(dict(install=DEFAULT["install"])))

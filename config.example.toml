@@ -9,7 +9,7 @@ shell = "bash" # bash or zsh
 packages = [] # For the optional Zsh setup, replace this line with the uncommented list below.
 # packages = ["ca-certificates", "curl", "fontconfig", "fzf", "git", "unzip", "zsh-autosuggestions", "zsh-syntax-highlighting"]
 
-# Commands run in the build container in declaration order.
+# Build as root without a terminal, project or profile. Extra apt packages follow.
 [install]
 herdr = '''
 arch=$(uname -m)
@@ -27,7 +27,7 @@ opencode = "npm install -g @opencode/cli@2 && npm cache clean --force"
 dsh = "npm install -g @deepseek-ai/dsh@0.3.0-rc.4 && npm cache clean --force"
 pi = "npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.11.0 && npm cache clean --force"
 
-# Optional examples only. Both repositories are disabled by default.
+# Optional build steps as node. Use [setup] below for prompts and ~/.config files.
 # To enable both, select Zsh, use the package list above and uncomment the entire block.
 # [install_user]
 # sexy_zsh = '''
@@ -71,3 +71,13 @@ mcp = []
 [agents.dsh]
 plugins = ["ponytail", "openspec"]
 mcp = []
+
+# Optional setup as node after the gateway starts and before Herdr opens.
+# Scripts can write to the project and profile. Each runs once per profile
+# until you edit it or remove <profile>/herdr-box/setup-<name>.
+# [setup]
+# git-defaults = '''
+# read -rp "Initial Git branch [main]: " branch
+# mkdir -p ~/.config/git
+# git config --file ~/.config/git/config init.defaultBranch "${branch:-main}"
+# '''
