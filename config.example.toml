@@ -6,8 +6,8 @@ direct_allow = [] # Example: ["git.intra:22", "192.168.10.8:443", "[fd00::8]:443
 clipboard = "manual" # manual, shared or off
 command = ["herdr"]
 shell = "bash" # bash or zsh
-packages = [] # For the optional Zsh setup, replace this line with the uncommented list below.
-# packages = ["ca-certificates", "curl", "fontconfig", "fzf", "git", "unzip", "zsh-autosuggestions", "zsh-syntax-highlighting"]
+packages = [] # For Zsh and Neovim, replace this line with the list below.
+# packages = ["ca-certificates", "curl", "fontconfig", "fzf", "git", "unzip", "zsh-autosuggestions", "zsh-syntax-highlighting", "pipx", "shellcheck", "yamllint", "ansible-core", "ansible-lint"]
 
 # Build as root without a terminal, project or profile. Extra apt packages follow.
 [install]
@@ -27,8 +27,9 @@ opencode = "npm install -g @opencode/cli@2 && npm cache clean --force"
 dsh = "npm install -g @deepseek-ai/dsh@0.3.0-rc.4 && npm cache clean --force"
 pi = "npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.11.0 && npm cache clean --force"
 
-# Optional build steps as node. Use [setup] below for prompts and ~/.config files.
-# To enable both, select Zsh, use the package list above and uncomment the entire block.
+# Optional simple-sexy-zsh and neovim-code recipes for Linux x86-64.
+# Set shell = "zsh", use the package list above and uncomment both tables below.
+# Back up any existing Neovim config in the profile before the first launch.
 # [install_user]
 # sexy_zsh = '''
 # git clone --depth 1 https://github.com/iskrantxusa/simple-sexy-zsh.git ~/simple-sexy-zsh
@@ -36,9 +37,21 @@ pi = "npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.11.0 && 
 # SIMPLE_SEXY_ZSH_SET_DEFAULT_SHELL=no ./install.sh
 # echo 'if [[ ! -e ~/.config/starship.toml && ! -L ~/.config/starship.toml ]]; then ln -s ~/simple-sexy-zsh/themes/everforest-dark-hard.toml ~/.config/starship.toml; fi' >> ~/.zshenv
 # '''
-# snippets = '''
-# curl -fsSL https://github.com/iskrantxusa/snippets-fzf.sh/raw/refs/heads/master/snippets-fzf.sh | bash
-# ln -s ~/.config/_snippets.txt ~/_snippets.txt
+# neovim-code = '''
+# curl -fsSL --retry 3 https://github.com/neovim/neovim/releases/download/v0.11.5/nvim-linux-x86_64.tar.gz -o nvim.tar.gz
+# echo 'b2f91117be5b5ea39edd7297156dc2a4a8df4add6c95a90809a8df19e7ab6f52  nvim.tar.gz' | sha256sum -c -
+# tar -xzf nvim.tar.gz
+# rm nvim.tar.gz
+# mkdir -p ~/.local/bin
+# ln -s ~/nvim-linux-x86_64/bin/nvim ~/.local/bin/nvim
+# git clone --no-checkout https://github.com/iskrantxusa/neovim-code.git ~/neovim-code
+# git -C ~/neovim-code checkout --detach 2351a3837a0114deecef2dac96fd18272626b0f5
+# '''
+
+# [setup]
+# neovim-code = '''
+# cd ~/neovim-code
+# ./install.sh --yes
 # '''
 
 # Extensions are installed inside the running container and cached per profile.
@@ -71,13 +84,3 @@ mcp = []
 [agents.dsh]
 plugins = ["ponytail", "openspec"]
 mcp = []
-
-# Optional setup as node after the gateway starts and before Herdr opens.
-# Scripts can write to the project and profile. Each runs once per profile
-# until you edit it or remove <profile>/herdr-box/setup-<name>.
-# [setup]
-# git-defaults = '''
-# read -rp "Initial Git branch [main]: " branch
-# mkdir -p ~/.config/git
-# git config --file ~/.config/git/config init.defaultBranch "${branch:-main}"
-# '''

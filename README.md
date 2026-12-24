@@ -126,7 +126,7 @@ packages = []
 
 ### Shell and extra software
 
-**Fresh installs use Bash.** The default build skips both `simple-sexy-zsh` and `snippets-fzf.sh`. Updating herdr-box preserves your existing shell and install recipes.
+**Fresh installs use Bash.** The default build skips both `simple-sexy-zsh` and `neovim-code`. Updating herdr-box preserves your existing shell and install recipes.
 
 For plain Zsh, set `shell = "zsh"` above `[install]` to install Zsh and select it through `SHELL`. An explicit Herdr `default_shell` takes precedence. Keep `command = ["herdr"]` to start the multiplexer.
 
@@ -157,20 +157,23 @@ echo 'alias ll="ls -alF"' >> .zshrc
 '''
 ```
 
-#### Enable the optional Zsh setup
+#### Enable Zsh and Neovim
 
-The [example config](config.example.toml) has commented recipes for [simple-sexy-zsh](https://github.com/iskrantxusa/simple-sexy-zsh) and [snippets-fzf.sh](https://github.com/iskrantxusa/snippets-fzf.sh). To enable both, edit `~/.config/herdr-box/config.toml` on the host.
+The [example config](config.example.toml) includes commented recipes for [simple-sexy-zsh](https://github.com/iskrantxusa/simple-sexy-zsh) and [neovim-code](https://github.com/iskrantxusa/neovim-code/tree/2351a3837a0114deecef2dac96fd18272626b0f5). The Neovim download targets **Linux x86-64**. Back up any existing `<profile>/nvim` first. The installer moves it aside and links the profile to the configuration in the image.
 
-1. Set `shell = "zsh"` above `[install]`.
-2. Replace `packages = []` with the full package list from the comment below it. Keep only one active `packages` key.
-3. Uncomment the block from `[install_user]` through the closing triple quotes of `snippets`. If you already have that table, add only the two recipes. Run `sexy_zsh` first so Zsh loads the snippets key bindings.
-4. Save your work and run `herdr-box restart` from the project directory. If you also updated the launcher, use `herdr-box stop && herdr-box` instead. The next launch builds the new image automatically.
+Edit `~/.config/herdr-box/config.toml` on the host. If you have an older config, copy the relevant entries from the example. Keep one copy of each table header.
 
-In a new pane, run `echo "$0"` to check the shell and `ssz-theme list` to see available themes. Press **Ctrl+R** to search snippets. The example stores the theme selection in `<profile>/starship.toml` and snippets in `<profile>/_snippets.txt`. Select a Nerd Font in your **host terminal** for prompt icons.
+1. Set `shell = "zsh"` above `[install]` and replace `packages = []` with the commented package list. Keep any extra packages you already use.
+2. Uncomment `[install_user]` and both recipes, `sexy_zsh` and `neovim-code`. They install Zsh customizations and Neovim in the image and clone the editor configuration.
+3. Uncomment `[setup]` and its `neovim-code` recipe. It downloads plugins and language servers through the runtime gateway on first launch. Remove `--yes` if you want to confirm installation interactively.
+4. Run `herdr-box` from the project directory. For an active session, save your work and run `herdr-box restart`. If you also updated the launcher, run `herdr-box stop && herdr-box` instead.
+
+- **Zsh** — Run `ssz-theme list` in a new pane. The selected theme persists in `<profile>/starship.toml`. Choose a Nerd Font in your **host terminal** for prompt icons.
+- **Neovim** — Run `~/neovim-code/install.sh --check` or open `nvim` and run `:DevOpsHealth`. The Terraform language server is included. The Terraform CLI is optional.
 
 ### Interactive profile setup
 
-Add `[setup]` to the host config and start `herdr-box` from a terminal. After the gateway and agent extensions are ready, the launcher runs the recipes in declaration order before opening Herdr. For example, ask once for the initial branch name for new Git repositories.
+Add recipes to the `[setup]` table in the host config and start `herdr-box` from a terminal. After the gateway and agent extensions are ready, the launcher runs the recipes in declaration order before opening Herdr. For example, ask once for the initial branch name for new Git repositories.
 
 ```toml
 [setup]
@@ -189,39 +192,6 @@ Check the result in a pane with `git config --get init.defaultBranch`. For unatt
 
 > [!WARNING]
 > Setup scripts have write access to the project and profile and use the runtime proxy or tunnel. Review scripts before enabling them and keep secrets out of recipes. Save persistent user files in `~/.config` or `$XDG_DATA_HOME` (`~/.config/data`). Changes elsewhere in the container home disappear on exit.
-
-<details>
-<summary>Example: Neovim with language servers on Linux x86-64</summary>
-
-This optional [neovim-code](https://github.com/iskrantxusa/neovim-code/tree/2351a3837a0114deecef2dac96fd18272626b0f5) recipe installs Neovim in the image and downloads plugins and language servers into the profile on first launch. Back up any existing Neovim configuration first. The installer moves an existing configuration aside and creates a link to the checkout in the image.
-
-Merge the packages into the existing top-level list. Add each recipe to its matching table, creating the table only if missing. Keep the existing `[install]` recipes.
-
-```toml
-packages = ["ca-certificates", "curl", "fzf", "unzip", "pipx", "shellcheck", "yamllint", "ansible-core", "ansible-lint"]
-
-[install_user]
-neovim-code = '''
-curl -fsSL --retry 3 https://github.com/neovim/neovim/releases/download/v0.11.5/nvim-linux-x86_64.tar.gz -o nvim.tar.gz
-echo 'b2f91117be5b5ea39edd7297156dc2a4a8df4add6c95a90809a8df19e7ab6f52  nvim.tar.gz' | sha256sum -c -
-tar -xzf nvim.tar.gz
-rm nvim.tar.gz
-mkdir -p ~/.local/bin
-ln -s ~/nvim-linux-x86_64/bin/nvim ~/.local/bin/nvim
-git clone --no-checkout https://github.com/iskrantxusa/neovim-code.git ~/neovim-code
-git -C ~/neovim-code checkout --detach 2351a3837a0114deecef2dac96fd18272626b0f5
-'''
-
-[setup]
-neovim-code = '''
-cd ~/neovim-code
-./install.sh --yes
-'''
-```
-
-Remove `--yes` to confirm installation interactively. In a Herdr pane, run `~/neovim-code/install.sh --check` or open `nvim` and run `:DevOpsHealth`. The recipe includes the Terraform language server. The Terraform CLI is optional.
-
-</details>
 
 ### Upgrading an existing profile
 
