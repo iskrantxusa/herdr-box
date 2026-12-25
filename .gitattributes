@@ -1,5 +1,5 @@
 # In a fresh clone only, before editing the notes:
 # git-agecrypt init
 # git-agecrypt config add -i /path/to/your/identity
-# git checkout-index -uf -- AGENTS.md
-/AGENTS.md filter=git-agecrypt diff=git-agecrypt -text -merge export-ignore
+# git checkout-index -uf -- MAINTAINERS.md
+/MAINTAINERS.md filter=git-agecrypt diff=git-agecrypt -text -merge export-ignore

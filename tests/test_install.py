@@ -10,9 +10,96 @@ from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 installer = runpy.run_path(str(ROOT / "install.py"))
+module = installer["install"].__globals__
 
 
 class InstallerTest(unittest.TestCase):
+    def test_package_commands(self):
+        names = ["podman", "newuidmap", "newgidmap", "ip", "nsenter", "Xlib"]
+        for distro in ("debian", "ubuntu", "linuxmint"):
+            self.assertEqual(installer["package_command"](distro, names),
+                             "sudo apt install podman uidmap iproute2 util-linux python3-xlib".split())
+        self.assertEqual(installer["package_command"]("fedora", names),
+                         "sudo dnf install podman shadow-utils iproute util-linux-core python3-xlib".split())
+        self.assertEqual(installer["package_command"]("arch", names),
+                         "sudo pacman -S --needed podman shadow iproute2 util-linux python-xlib".split())
+        self.assertEqual(installer["package_command"]("unknown", names), [])
+
+    def test_packages_require_consent_and_recheck(self):
+        missing = Mock(return_value=(["podman"], ["tmux"]))
+        confirm = Mock(return_value=False)
+        with (patch.dict(module, missing_tools=missing, confirm=confirm),
+              patch("platform.freedesktop_os_release", return_value={"ID": "ubuntu"}),
+              patch("shutil.which", return_value="/usr/bin/mock"), patch("builtins.open"),
+              patch("subprocess.run") as run, patch("sys.stderr")):
+            with self.assertRaisesRegex(ValueError, "podman"):
+                installer["check_packages"]()
+            run.assert_not_called()
+            confirm.return_value = True
+            run.return_value.returncode = 0
+            missing.side_effect = [(["podman"], ["tmux"]), ([], ["tmux"]), ([], [])]
+            self.assertFalse(installer["check_packages"]())
+            self.assertEqual(run.call_args.args[0], ["sudo", "apt", "install", "podman", "tmux"])
+            self.assertTrue(installer["check_packages"]())
+            self.assertEqual(run.call_count, 1)
+
+    def test_runtime_checks(self):
+        maps = "0 1000 1\n1 100000 65536\n"
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, XDG_RUNTIME_DIR=tmp),
+              patch("os.access", return_value=True) as access, patch("subprocess.run") as run):
+            run.return_value.returncode = 0
+            run.return_value.stdout = maps + "gid\n" + maps
+            installer["check_runtime"]()
+            for uid, gid, error in [(maps, "0 1000 1", "subgid"), ("0 1000 1", maps, "subuid")]:
+                run.return_value.stdout = uid + "\ngid\n" + gid
+                with self.assertRaisesRegex(ValueError, error):
+                    installer["check_runtime"]()
+            run.return_value.returncode = 1
+            run.return_value.stderr = "unshare failed"
+            with self.assertRaisesRegex(ValueError, "unshare failed"):
+                installer["check_runtime"]()
+            access.side_effect = lambda path, mode: path != "/dev/net/tun"
+            with self.assertRaisesRegex(ValueError, "/dev/net/tun"):
+                installer["check_runtime"]()
+            os.environ["XDG_RUNTIME_DIR"] = ""
+            with self.assertRaisesRegex(ValueError, "XDG_RUNTIME_DIR"):
+                installer["check_runtime"]()
+
+    def test_wizard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.toml"
+            text = installer["initial_config"](["openspec"]).replace("127.0.0.1", "user:secret@127.0.0.1")
+            path.write_text(text)
+            prompt = Mock(side_effect=["1", "", "", "", ""])
+            with patch.dict(module, prompt=prompt), patch("sys.stderr"):
+                installer["configure"](path, True)
+                self.assertNotIn("secret", str(prompt.call_args_list))
+                self.assertEqual(path.read_text(), text)
+                prompt.side_effect = ["1", "tunnel", "bad", "10.8.0.2", "off", "zsh", "n"]
+                installer["configure"](path, True)
+                self.assertEqual(path.read_text(), text)
+                prompt.side_effect = ["1", "tunnel", "10.8.0.2", "off", "zsh", "y"]
+                installer["configure"](path, True)
+            expected = dict(tomllib.loads(text), network="tunnel", tunnel_ip="10.8.0.2",
+                            clipboard="off", shell="zsh")
+            self.assertEqual(tomllib.loads(path.read_text()), expected)
+            self.assertIn('shell = "zsh" # bash or zsh', path.read_text())
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            with self.assertRaisesRegex(ValueError, "changed"):
+                installer["save_settings"](path, text, {"shell": "zsh"})
+
+    def test_editor_and_skip(self):
+        with (patch.dict(module, prompt=Mock(side_effect=[None, "", "2"])),
+              patch.dict(os.environ, VISUAL='example --wait "two words"'),
+              patch("builtins.open") as tty, patch("subprocess.run") as run):
+            path = ROOT / "config.example.toml"
+            installer["configure"](path, True)
+            installer["configure"](path, True)
+            run.assert_not_called()
+            installer["configure"](path, True)
+            self.assertEqual(run.call_args.args[0], ["example", "--wait", "two words", str(path)])
+            self.assertIs(run.call_args.kwargs["stdin"], tty.return_value.__enter__.return_value)
+
     def test_plugin_choices(self):
         for answers, expected in [([b"\n", b"no\n"], []), ([b"Y\n", b"n\n"], ["ponytail"]),
                                   ([b"n\n", b"yes\n"], ["openspec"]),
@@ -41,7 +128,8 @@ class InstallerTest(unittest.TestCase):
 
     def test_existing_gateway_and_config(self):
         choose = Mock(return_value=[])
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(installer["install"].__globals__, choose_plugins=choose):
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(module, choose_plugins=choose,
+              check_packages=Mock(side_effect=[False, True]), check_runtime=Mock(), configure=Mock())):
             bindir = Path(tmp) / "bin"
             bindir.mkdir()
             binary = bindir / "sing-box"
@@ -49,7 +137,7 @@ class InstallerTest(unittest.TestCase):
             binary.chmod(0o755)
             config = Path(tmp) / "config/herdr-box/config.toml"
             installer["install"](bindir, config)
-            self.assertEqual(config.read_bytes(), (ROOT / "config.example.toml").read_bytes())
+            self.assertEqual(tomllib.loads(config.read_text())["clipboard"], "off")
             self.assertEqual(config.stat().st_mode & 0o777, 0o600)
             config.write_text("# private settings\n")
             installer["install"](bindir, config)
@@ -58,6 +146,7 @@ class InstallerTest(unittest.TestCase):
             self.assertEqual((bindir / "herdr-box").read_bytes(), (ROOT / "herdr-box").read_bytes())
             self.assertTrue(os.access(bindir / "herdr-box", os.X_OK))
 
+    @unittest.skipUnless(os.access("/dev/net/tun", os.R_OK | os.W_OK), "requires host TUN access")
     def test_shell_bootstrap_without_git(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
@@ -71,16 +160,22 @@ class InstallerTest(unittest.TestCase):
             gateway = home / "sing-box"
             gateway.write_text("#!/bin/sh\necho 'sing-box version 1.14.8'\necho 'Tags: with_gvisor'\n")
             gateway.chmod(0o755)
-            env = dict(os.environ, HOME=tmp, XDG_CONFIG_HOME=str(home / ".config"),
+            env = dict(os.environ, HOME=tmp, XDG_CONFIG_HOME=str(home / ".config"), XDG_RUNTIME_DIR=tmp,
                        PATH=tmp + os.pathsep + os.environ["PATH"])
-            subprocess.run(["sh"], input=(ROOT / "install.sh").read_bytes(),
-                           cwd=tmp, env=env, check=True, stderr=subprocess.PIPE, timeout=10)
+            result = subprocess.run(["sh"], input=(ROOT / "install.sh").read_bytes(),
+                                    cwd=tmp, env=env, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(b"Installation complete.", result.stderr)
+            self.assertNotIn(b"Setup wizard", result.stderr)
+            self.assertNotIn(b"\x1b", result.stderr)
             for name in ("herdr-box", "herdr-clipboard", "herdr-extensions"):
                 binary = home / ".local/bin" / name
                 self.assertEqual(binary.read_bytes(), (ROOT / name).read_bytes())
                 self.assertTrue(os.access(binary, os.X_OK))
-            self.assertEqual((home / ".config/herdr-box/config.toml").read_bytes(),
-                             (ROOT / "config.example.toml").read_bytes())
+            expected = tomllib.loads((ROOT / "config.example.toml").read_text())
+            if installer["missing_tools"]()[1]:
+                expected["clipboard"] = "off"
+            self.assertEqual(tomllib.loads((home / ".config/herdr-box/config.toml").read_text()), expected)
 
     def test_corrupt_download_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:

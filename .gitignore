@@ -1,5 +1,7 @@
 # Local credentials and decrypted maintainer notes
 /[Aa][Gg][Ee][Nn][Tt]*.[mM][dD]
+!/AGENTS.md
+/[Mm][Aa][Ii][Nn][Tt][Aa][Ii][Nn][Ee][Rr]*.[mM][dD]
 *.key
 *.pem
 .env

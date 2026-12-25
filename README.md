@@ -4,7 +4,7 @@
 
 **Run a team of coding agents from a single project directory on Linux.**
 
-[Install](#install) · [First session](#first-session) · [Commands](#commands) · [Configuration](#configuration) · [Shell](#shell-and-extra-software) · [Interactive setup](#interactive-profile-setup) · [Plugins & MCP](#plugins-skills-and-mcp) · [Networking](#networking) · [Clipboard](#clipboard) · [Tests](#tests)
+[Install](#install) · [AI agents](#install-with-an-ai-agent) · [First session](#first-session) · [Commands](#commands) · [Configuration](#configuration) · [Shell](#shell-and-extra-software) · [Interactive setup](#interactive-profile-setup) · [Plugins & MCP](#plugins-skills-and-mcp) · [Networking](#networking) · [Clipboard](#clipboard) · [Tests](#tests)
 
 </div>
 
@@ -27,24 +27,74 @@ Proxy or VPN ◀────── sing-box ◀──── TUN ─────�
 
 ## Install
 
-On a Linux machine with [the prerequisites below](#prerequisites), run this as your regular user. No Git checkout is needed.
+Start with Linux and Python 3.11+ at `/usr/bin/python3`. Run the installer as your regular user. It checks [host dependencies](#prerequisites) and asks before installing system packages.
+
+### One-line install
+
+The [bootstrap script](install.sh) uses curl and tar to download and unpack the current `main` archive, then runs the [Python installer](install.py). If curl or tar is missing, use the Git method below.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/iskrantxusa/herdr-box/main/install.sh | sh && export PATH="$HOME/.local/bin:$PATH"
 ```
 
-[Review the bootstrap script](install.sh) and [Python installer](install.py) before running them. The command downloads the current `main` archive, installs the launcher and its clipboard and extension helpers in `~/.local/bin`, and puts that directory on the current shell’s search path. To keep it there, add the `export` command to your shell profile.
+### Install from a Git clone
+
+With Git installed, clone the repository and run the installer from its root.
+
+```sh
+git clone https://github.com/iskrantxusa/herdr-box.git
+cd herdr-box
+./install.py
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+### Install with an AI agent
+
+Give your coding agent this prompt on the Linux host.
+
+> Install and configure herdr-box from https://github.com/iskrantxusa/herdr-box following the repository's [AGENTS.md](AGENTS.md). Ask me before installing system packages or changing network settings.
+
+In a checkout, an agent that reads `AGENTS.md` can also handle “Install herdr-box” and suggest it for isolated coding sessions.
+
+### First install and updates
+
+Both methods install the launcher and its clipboard and extension helpers in `~/.local/bin`. To keep that directory on your search path in new terminals, add the `export` command to your shell profile.
 
 When creating a config, the installer asks separately about [Ponytail and OpenSpec](#plugins-skills-and-mcp). Each prompt has its own **60-second timeout**. Type `y` or `yes` and press Enter to enable that plugin for all four agents. Press Enter to skip it. A timeout leaves that plugin commented out. Without an interactive terminal, both prompts are skipped and both plugins stay disabled.
 
-The installer reuses a compatible sing-box 1.14.x with gVisor or downloads sing-box 1.14.8 and verifies its SHA-256 checksum. Automatic gateway downloads support x86-64 and ARM64. Run the same command to update. Existing configuration is preserved. From a local checkout, run `./install.py`.
+The installer reuses a compatible sing-box 1.14.x with gVisor or downloads sing-box 1.14.8 and verifies its SHA-256 checksum. Automatic gateway downloads support x86-64 and ARM64.
+
+To update, rerun the one-line command or run `git pull --ff-only && ./install.py` from your clone. Both methods preserve your existing configuration.
+
+### Finish setup
+
+The installer reports five stages and prints **Installation complete** with the config path. In a terminal, choose what to do next. This menu also appears on updates.
+
+| Key | Action |
+| --- | --- |
+| `1` | Run the setup wizard for a proxy or tunnel, clipboard mode and Bash or Zsh. Press Enter to keep a setting. Confirm before saving, or press Ctrl+C to cancel. |
+| `2` | Open the host config in `$VISUAL`, `$EDITOR` or an available terminal editor. Use this for proxy credentials and custom recipes. The installer checks TOML syntax when the editor exits. |
+| Enter | Finish without further changes. This is the default after 60 seconds or without a terminal. |
+
+The wizard checks the address format. The launcher checks the tunnel interface and route at startup. Set `NO_COLOR=1` to disable colored installer headings.
 
 ### Prerequisites
 
-- Linux with rootless Podman, subordinate UID/GID ranges, a user runtime directory and access to `/dev/net/tun`.
-- Python 3.11+ at `/usr/bin/python3`, curl, tar, iproute2 and util-linux.
-- For the default interactive X11 clipboard, install tmux, xclip and python3-xlib. Set `clipboard = "off"` to skip this integration.
-- A running proxy (default SOCKS5 at `127.0.0.1:3128`) or an existing IPv4 tunnel on the host.
+The installer checks for Podman, `newuidmap`, `newgidmap`, `ip`, `nsenter`, curl and tar. It also checks for tmux, xclip and Python Xlib for the optional X11 clipboard.
+
+| Host | Package command offered for missing tools |
+| --- | --- |
+| Debian, Ubuntu, Linux Mint | `sudo apt install …` |
+| Fedora | `sudo dnf install …` |
+| Arch Linux | `sudo pacman -S --needed …` |
+
+Review the command in your terminal. Only an explicit yes within 60 seconds starts the package manager. Enter your password in the terminal if sudo asks. Without confirmation, sudo or a terminal, install the listed dependencies manually. On other distributions, use your own package manager. Rerun the installer if required commands are missing.
+
+Missing clipboard tools do not block installation. A new config starts with `clipboard = "off"` in that case. Once the tools are available, set `clipboard = "manual"` to enable shortcuts. Updates leave existing settings unchanged.
+
+The installer checks that `XDG_RUNTIME_DIR` belongs to your user and is writable, that `/dev/net/tun` is accessible for reading and writing, and that rootless Podman can map UID and GID 1000. If these checks fail, log in as a regular user and check `podman unshare id`. Ask your administrator about TUN access or subordinate UID/GID ranges if needed. The installer does not change kernel settings or account mappings.
+
+Before the first session, start a proxy (default SOCKS5 at `127.0.0.1:3128`) or configure an existing [host tunnel](#host-tunnel).
 
 <details>
 <summary>Debian 12 / Ubuntu 24.04 package example</summary>
@@ -53,8 +103,6 @@ The installer reuses a compatible sing-box 1.14.x with gVisor or downloads sing-
 sudo apt install podman uidmap python3 curl tar iproute2 util-linux tmux xclip python3-xlib
 podman unshare id
 ```
-
-Run the installer as your own user. The installer does not change system packages, kernel settings or account mappings.
 
 </details>
 
