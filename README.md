@@ -115,7 +115,7 @@ cd ~/projects/my-app
 herdr-box
 ```
 
-The first launch builds the image using Podman’s build network. Once the runtime gateway is ready, the container downloads any plugins you selected through your proxy or tunnel. Open a shell pane in Herdr and run `pwd` to see `/workspace`. Use the agent’s supported device sign-in or API key flow inside the container.
+The first launch uses Podman’s build network to download the image dependencies and selected agent plugins. At startup, herdr-box activates the bundled plugins locally. Open a shell pane in Herdr and run `pwd` to see `/workspace`. Use the agent’s supported device sign-in or API key flow inside the container.
 
 | Agent | Run in a Herdr pane |
 | --- | --- |
@@ -314,7 +314,7 @@ Replace the example endpoints with your own. To share a server with another agen
 
 #### Apply and verify changes
 
-Run `herdr-box restart` from the project directory on the host after editing the config. Extension changes do not require an image rebuild. Check the result in a Herdr pane.
+Run `herdr-box restart` from the project directory on the host after editing the config. Changing the set of selected sources or versions automatically selects or builds a matching image. Reassigning the same packages to other agents and editing MCP settings reuse the image. After updating the launcher, use `herdr-box stop && herdr-box` once so the new launcher manages the session. Check the result in a Herdr pane.
 
 | Agent | Inspect plugins or skills | Inspect MCP |
 | --- | --- | --- |
@@ -325,7 +325,8 @@ Run `herdr-box restart` from the project directory on the host after editing the
 
 OpenCode can take a few seconds to populate its lists. DSH shows configuration only. Run `openspec --version` to check the CLI. Extension sync leaves your project untouched. Run `openspec init` only if you want to initialize the project.
 
-- **Updates** use the cached package until you change its source or version. Projects sharing a profile share these settings and run setup one at a time.
+- **Builds** download each selected GitHub or npm package into `/opt/herdr-box/packages` and generate OpenSpec skills as the unprivileged user. The build network uses Podman DNS outside the runtime gateway. Check host and build connectivity if a download fails.
+- **Startup** copies missing packages from the image to the profile under a lock. Existing caches remain usable. Activation never falls back to a network download. If a bundle is missing, run `herdr-box build` with the same config. Agent requests, MCP connections and `[setup]` scripts still use the runtime gateway.
 - **Removal** requires keeping the agent table and setting `plugins = []` and `mcp = []`. Omitting the table skips synchronization for that agent. Keep manual settings outside managed sections and use distinct MCP names.
 - **Setup failures** stop the launch before Herdr starts. Check the error in the original terminal, correct the config or restore connectivity, then launch again.
 
@@ -335,7 +336,7 @@ OpenCode can take a few seconds to populate its lists. DSH shows configuration o
 | --- | --- |
 | Project edits | The directory where you launched herdr-box |
 | Agent credentials, settings and history | The configured `profile`, shared across projects that select it |
-| Downloaded extension packages | `<profile>/herdr-box/packages` |
+| Profile copies of bundled extensions | `<profile>/herdr-box/packages` |
 | Successful setup markers | `<profile>/herdr-box/setup-<name>` |
 | Herdr layout, config and server sockets | `~/.local/state/herdr-box/projects/<id>/herdr` (respects `XDG_STATE_HOME`) |
 
@@ -406,6 +407,6 @@ unshare -Urn python3 tests/tunnel.py "$(command -v sing-box)"
 python3 tests/podman.py
 python3 tests/clipboard.py
 python3 tests/control.py
-# Downloads extensions through the example proxy. Pass a host tunnel IPv4 as the first argument to use it instead.
+# Tests offline activation, then concurrent sessions. Pass a host tunnel IPv4 to override the runtime proxy.
 python3 tests/extensions.py
 ```

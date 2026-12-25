@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Synchronize trusted extensions inside the networked, unprivileged container."""
+"""Prepare extensions during image builds and activate them offline at startup."""
 import fcntl
 import hashlib
 import json
@@ -11,6 +11,7 @@ import sys
 import tempfile
 import tomllib
 
+BUNDLE = Path("/opt/herdr-box/packages")
 CONFIG = Path.home() / ".config"
 ROOT = CONFIG / "herdr-box"
 HOMES = {"codex": CONFIG / "codex", "pi": CONFIG / "pi/agent",
@@ -38,13 +39,28 @@ def run(*cmd, **kwargs):
     sp.run(cmd, check=True, stdin=sp.DEVNULL, stdout=sp.DEVNULL, timeout=120, **kwargs)
 
 
-def package(source, version):
+def package(source, version, build=False):
     kind, name = source.split(":", 1)
     key = hashlib.sha256(f"{source}@{version}".encode()).hexdigest()[:24]
-    dest = ROOT / "packages" / key
+    bundled = BUNDLE / key
+    dest = bundled if build else ROOT / "packages" / key
     spec = source == "npm:@fission-ai/openspec"
     relative = Path("plugin") if kind == "github" else Path("node_modules") / name
-    if not dest.exists():
+
+    def complete(path):
+        return (path / relative).is_dir() and (not spec or (
+            (path / "node_modules/.bin/openspec").is_file() and (path / "skills/openspec/SKILL.md").is_file()))
+
+    if not build:
+        if not complete(bundled):
+            raise ValueError(f"Missing or incomplete {source}@{version} in image. Run herdr-box build.")
+        if not dest.exists():
+            dest.parent.mkdir(exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+                stage = Path(tmp) / "package"
+                shutil.copytree(bundled, stage, symlinks=True)
+                stage.rename(dest)
+    elif not dest.exists():
         print(f"herdr-box: {source}@{version}", file=sys.stderr, flush=True)
         dest.parent.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
@@ -74,7 +90,7 @@ def package(source, version):
                         cwd=project, env=env)
                     shutil.copytree(Path(work) / ".agents/skills", stage / "skills")
             stage.rename(dest)
-    if not (dest / relative).is_dir() or (spec and not (dest / "node_modules/.bin/openspec").is_file()):
+    if not complete(dest):
         raise ValueError(f"Incomplete extension cache. Move {dest} aside and retry")
     return dest / relative, dest if spec else None
 
@@ -268,7 +284,7 @@ def sync(agents):
             elif agent == "opencode" and (source / ".opencode/plugins").is_dir():
                 native[name] = str(source / ".opencode/plugins")
             elif agent == "opencode" and plugin["source"].startswith("npm:"):
-                native[name] = plugin["source"][4:] + "@" + plugin["version"]
+                native[name] = str(source)
             elif agent == "pi" and "pi" in load(source / "package.json"):
                 native[name] = str(source)
             else:
@@ -299,10 +315,14 @@ def sync(agents):
 
 if __name__ == "__main__":
     try:
+        if sys.argv[1:2] == ["--build"]:
+            package(*sys.argv[2:], build=True)
+            sys.exit(0)
         os.umask(0o077)
         ROOT.mkdir(parents=True, exist_ok=True)
         lock = os.open(ROOT, os.O_DIRECTORY)
         fcntl.flock(lock, fcntl.LOCK_EX)
         sync(json.load(sys.stdin))
     except (OSError, ValueError, sp.SubprocessError) as error:
-        sys.exit(f"herdr-box: {error}")
+        label = "@".join(sys.argv[2:]) if sys.argv[1:2] == ["--build"] else "extensions"
+        sys.exit(f"herdr-box: {label}: {error}")

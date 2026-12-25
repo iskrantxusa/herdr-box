@@ -179,6 +179,16 @@ def containerfile(config):
         result += "USER node\nWORKDIR /home/node\nENV HOME=/home/node PATH=/home/node/.local/bin:${PATH}\n"
         for script in user.values():
             result += "RUN " + json.dumps(["/bin/bash", "-eo", "pipefail", "-c", script]) + "\n"
+    agents, _ = extensions(config, check_env=False)
+    packages = sorted({(p["source"], p["version"]) for a in agents.values() for p in a["plugins"].values()})
+    if packages:
+        helper = Path(__file__).resolve().with_name("herdr-extensions")
+        result += ("USER root\nRUN install -d -o node -g node /opt/herdr-box/packages\n"
+                   "COPY herdr-extensions /opt/herdr-box/prepare\nUSER node\nWORKDIR /home/node\n"
+                   "# " + hashlib.sha256(helper.read_bytes()).hexdigest() + "\n")
+        for source, version in packages:
+            result += "RUN " + json.dumps(["/usr/bin/python3", "-I", "/opt/herdr-box/prepare",
+                                           "--build", source, version]) + "\n"
     return result
 
 
@@ -192,6 +202,10 @@ def image(config, directory, rebuild):
         context = directory / "build"
         context.mkdir()
         (context / "Containerfile").write_text(contents)
+        if "\nCOPY herdr-extensions " in contents:
+            helper = context / "herdr-extensions"
+            shutil.copyfile(Path(__file__).resolve().with_name("herdr-extensions"), helper)
+            helper.chmod(0o644)
         sp.run([*PODMAN, "build", "--http-proxy=false", "-t", tag, str(context)], check=True)
     return tag
 
@@ -379,7 +393,7 @@ def mcp_env(key, item):
     return strings([item["bearer_token_env"]], f"mcp.{key}.bearer_token_env") if "bearer_token_env" in item else []
 
 
-def extensions(config):
+def extensions(config, check_env=True):
     agents = config.get("agents", {})
     plugins = config.get("plugins", {})
     servers = config.get("mcp", {})
@@ -408,7 +422,7 @@ def extensions(config):
                     secrets.update(mcp_env(key, item))
                 selected[kind][key] = item
     for key in secrets:
-        if not re.fullmatch(r"HERDR_MCP_[A-Z0-9_]+", key) or not os.environ.get(key):
+        if not re.fullmatch(r"HERDR_MCP_[A-Z0-9_]+", key) or (check_env and not os.environ.get(key)):
             raise ValueError(f"MCP: нужна заданная переменная хоста HERDR_MCP_* ({key})")
     return result, sorted(secrets)
 
@@ -600,7 +614,7 @@ def settings(args):
     containerfile(config)
     interfaces = json.loads(sp.check_output(["ip", "-j", "address", "show"])) if args.action == "run" else None
     policy = gateway(config, "", interfaces)
-    return project, profile, config, command, clipboard, runtime, policy, extensions(config)
+    return project, profile, config, command, clipboard, runtime, policy, extensions(config, check_env=args.action == "run")
 
 
 def launch(args):
