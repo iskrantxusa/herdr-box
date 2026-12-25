@@ -383,7 +383,7 @@ direct_allow = ["git.internal.example:22", "192.168.10.8:443", "[fd00::8]:443"]
 
 ## Clipboard
 
-Interactive X11 sessions use a separate Xvfb display inside the container. Text and PNG transfers are limited to 16 MiB. Without a terminal or `DISPLAY`, the bridge is disabled.
+Interactive X11 sessions use a separate Xvfb display inside the container. Text and PNG transfers are limited to 16 MiB. Without a terminal, `DISPLAY`, or the required X11 clipboard tools, the bridge is disabled; missing tools produce a warning and the session still starts.
 
 | Mode | Behavior |
 | --- | --- |

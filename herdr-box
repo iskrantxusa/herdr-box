@@ -449,8 +449,20 @@ for name, script in json.loads(sys.argv[1]).items():
 """
 
 
+def bridge_mode(clipboard):
+    if clipboard == "off" or not sys.stdin.isatty() or not os.environ.get("DISPLAY"):
+        return False
+    helper = Path(__file__).resolve().with_name("herdr-clipboard")
+    missing = runpy.run_path(str(helper))["missing"](clipboard)
+    if missing:
+        print(f"herdr-box: буфер X11 отключён: не найдено {', '.join(missing)}. "
+              'Установите недостающие инструменты или задайте clipboard = "off".', file=sys.stderr)
+        return False
+    return True
+
+
 def session(args, directory, tag, project, profile, herdr, policy, command, clipboard, addons, config):
-    bridge = clipboard != "off" and sys.stdin.isatty() and bool(os.environ.get("DISPLAY"))
+    bridge = bridge_mode(clipboard)
     name = "herdr-box-" + uuid.uuid4().hex
     resolver = directory / "resolv.conf"
     resolver.write_text(f"nameserver {DNS}\n")

@@ -1,8 +1,10 @@
+import io
 import json
 import os
 from pathlib import Path
 import runpy
 import subprocess as sp
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -14,6 +16,26 @@ DEFAULT = tomllib.loads((ROOT / "config.example.toml").read_text())
 
 
 class LauncherTest(unittest.TestCase):
+    def test_clipboard_bridge_disables_when_tools_missing(self):
+        clip = runpy.run_path(str(ROOT / "herdr-clipboard"))
+        with patch("shutil.which", side_effect=lambda name: None if name == "xclip" else "/usr/bin/" + name):
+            self.assertEqual(clip["missing"]("manual"), ["xclip"])
+        with patch("shutil.which", return_value="/usr/bin/mock"), \
+                patch("importlib.util.find_spec", return_value=None):
+            self.assertEqual(clip["missing"]("shared"), ["python3-xlib"])
+        err = io.StringIO()
+        with patch.object(sys.stdin, "isatty", return_value=True), \
+                patch.dict(os.environ, {"DISPLAY": ":0", "VTE_VERSION": ""}), \
+                patch("shutil.which", side_effect=lambda name: None if name == "xclip" else "/usr/bin/" + name), \
+                patch("sys.stderr", err):
+            self.assertFalse(box["bridge_mode"]("manual"))
+            self.assertIn("xclip", err.getvalue())
+        with patch.object(sys.stdin, "isatty", return_value=True), \
+                patch.dict(os.environ, {"DISPLAY": ":0", "VTE_VERSION": ""}), \
+                patch("shutil.which", return_value="/usr/bin/mock"), \
+                patch("importlib.util.find_spec", return_value=object()):
+            self.assertTrue(box["bridge_mode"]("manual"))
+
     def test_setup_retries_and_caches_success_per_profile(self):
         recipes = {"prompt": 'read -r answer; test "$answer" = yes'}
         self.assertEqual(box["containerfile"](DEFAULT), box["containerfile"](dict(DEFAULT, setup=recipes)))
