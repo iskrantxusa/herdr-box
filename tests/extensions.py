@@ -7,6 +7,7 @@ import runpy
 import subprocess as sp
 import sys
 import tempfile
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 # A local stdio server with a single tool. No model or credentials are required.
@@ -57,6 +58,17 @@ def main():
         example = example.replace("~/.local/share/herdr-box/profile", str(base / "profile"))
         if len(sys.argv) > 1:
             example = "tunnel_ip = " + json.dumps(sys.argv[1]) + "\n" + example.replace('network = "proxy"', 'network = "tunnel"')
+        config = base / "build.toml"
+        config.write_text(example)
+        build = sp.check_output([str(ROOT / "herdr-box"), "build", "--config", str(config)], text=True)
+        tag = build.splitlines()[-1]
+        agents, _ = runpy.run_path(str(ROOT / "herdr-box"))["extensions"](tomllib.loads(example))
+        # A fresh profile with no network must be enough to activate every bundled plugin.
+        sp.run(["podman", "--remote=false", "run", "--rm", "-i", "--network=none", "--pull=never",
+                "--user=1000:1000", "--cap-drop=ALL", "-e", "CODEX_HOME=/home/node/.config/codex",
+                "-e", "DSH_HOME=/home/node/.config/dsh", "-e", "PI_CODING_AGENT_DIR=/home/node/.config/pi/agent",
+                tag, "sh", "-ec", 'python3 -I /opt/herdr-box/prepare; PATH="$HOME/.config/herdr-box/bin:$PATH"\n' + PROBE],
+               input=json.dumps(agents), text=True, check=True)
         example = example.replace("mcp = []", 'mcp = ["probe"]')
         example += '\n[mcp.probe]\nenv = ["HERDR_MCP_TEST"]\ncommand = ' + json.dumps(["python3", "-c", SERVER])
 
@@ -75,7 +87,7 @@ def main():
 
         with ThreadPoolExecutor(2) as pool:
             logs = "".join(pool.map(launch, (1, 2)))
-        assert logs.count("herdr-box: github:") == logs.count("herdr-box: npm:") == 1, logs
+        assert "herdr-box: github:" not in logs and "herdr-box: npm:" not in logs, logs
         assert "herdr-box:" not in launch(3)
     print("OK: parallel extension setup, cache, skills, MCP, clean workspaces")
 

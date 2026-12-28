@@ -55,6 +55,7 @@ pi = "npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.11.0 && 
 # '''
 
 # Optional plugins. The installer asks about each one when creating this file.
+# Selected packages download during image builds. Activation uses local files.
 # To enable later, uncomment the chosen sources and the desired agent tables.
 # Keep only the enabled plugin names in each agent's list.
 

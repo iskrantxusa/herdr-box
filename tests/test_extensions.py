@@ -22,7 +22,7 @@ class ExtensionTest(unittest.TestCase):
         self.root = base / "herdr-box"
         self.root.mkdir()
         self.homes = {name: base / name for name in ENABLED["agents"]}
-        self.enterContext(patch.dict(ext["sync"].__globals__, ROOT=self.root, HOMES=self.homes))
+        self.enterContext(patch.dict(ext["sync"].__globals__, ROOT=self.root, HOMES=self.homes, BUNDLE=base / "image"))
 
     def test_selection_and_validation(self):
         self.assertEqual(box["extensions"]({}), ({}, []))
@@ -32,7 +32,16 @@ class ExtensionTest(unittest.TestCase):
         for options in agents.values():
             self.assertEqual(options["plugins"], ENABLED["plugins"])
             self.assertEqual(options["mcp"], {})
-        self.assertEqual(box["containerfile"](ENABLED), box["containerfile"](dict(ENABLED, agents={})))
+        recipe = box["containerfile"](ENABLED)
+        self.assertEqual(recipe.count('"--build"'), 2)
+        self.assertEqual(recipe, box["containerfile"](dict(ENABLED, agents={"pi": ENABLED["agents"]["pi"]})))
+        self.assertNotEqual(recipe, box["containerfile"](dict(ENABLED, agents={})))
+        plugins = dict(ENABLED["plugins"])
+        plugins["ponytail"] = dict(plugins["ponytail"], version="9.9.9")
+        self.assertNotEqual(recipe, box["containerfile"](dict(ENABLED, plugins=plugins)))
+        private = dict(ENABLED, agents={"pi": dict(ENABLED["agents"]["pi"], mcp=["private"])},
+                       mcp={"private": {"url": "https://private.example", "bearer_token_env": "HERDR_MCP_KEY"}})
+        self.assertEqual(recipe, box["containerfile"](private))
         for config in (dict(agents={"other": {}}), dict(agents={"codex": {"plugins": ["missing"]}}),
                        dict(ENABLED, plugins={"ponytail": {"source": "github:../test", "version": "1"}})):
             with self.assertRaises(ValueError):
@@ -81,7 +90,15 @@ class ExtensionTest(unittest.TestCase):
         with patch("shutil.which", return_value="/bin/x"), patch.dict(ext["sync"].__globals__, run=fake_npm):
             for version in ("1.0.0", "2.0.0"):
                 agents = {"dsh": dict(plugins=dict(sample=dict(source="npm:example", version=version)), mcp={})}
-                ext["sync"](agents)
+                with self.assertRaisesRegex(ValueError, "herdr-box build"):
+                    ext["sync"](agents)
+                ext["package"]("npm:example", version, build=True)
+                with patch.dict(ext["sync"].__globals__, run=self.fail):
+                    ext["sync"](agents)
+                    ext["sync"]({"opencode": agents["dsh"]})
+                    path, = json.loads((self.root / "opencode.json").read_text())["plugins"]
+                    self.assertTrue(Path(path).is_dir())
+                    self.assertTrue(Path(path).is_relative_to(self.root / "packages"))
                 self.assertEqual(skill.read_text(), "example@" + version)
                 with patch.dict(ext["sync"].__globals__, run=self.fail):
                     ext["sync"](agents)

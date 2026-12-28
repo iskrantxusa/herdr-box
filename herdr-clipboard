@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -I
 """Host-side X11 clipboard bridge. The guest has its own Xvfb display."""
 import hashlib
+import importlib.util
 import os
 from pathlib import Path
 import select
@@ -196,10 +197,18 @@ def mirror(name):
             proc.wait()
 
 
+def missing(mode):
+    missing = [program for program in ("tmux", "xclip") if not shutil.which(program)]
+    if mode == "shared" or (os.environ.get("VTE_VERSION") and "TMUX" not in os.environ):
+        if importlib.util.find_spec("Xlib") is None:
+            missing.append("python3-xlib")
+    return missing
+
+
 def session(directory, name, mode, command):
-    for program in ("tmux", "xclip"):
-        if not shutil.which(program):
-            raise ValueError(f"Для буфера X11 требуется {program}")
+    absent = missing(mode)
+    if absent:
+        raise ValueError(f"Для буфера X11 требуется {absent[0]}")
     vte = bool(os.environ.get("VTE_VERSION")) and "TMUX" not in os.environ
     if mode == "shared" or vte:
         try:
