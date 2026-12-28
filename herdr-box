@@ -497,6 +497,13 @@ def bridge_mode(clipboard):
     return True
 
 
+def opencode_state(name, action):
+    helper = Path(__file__).resolve().with_name("herdr-opencode")
+    with helper.open("rb") as source:
+        sp.run([*PODMAN, "exec", "-i", "-w", "/tmp", name, "/usr/bin/python3", "-I", "-", action],
+               stdin=source, check=True, timeout=15)
+
+
 def session(args, directory, tag, project, profile, herdr, policy, command, clipboard, addons, config):
     bridge = bridge_mode(clipboard)
     name = "herdr-box-" + uuid.uuid4().hex
@@ -504,6 +511,7 @@ def session(args, directory, tag, project, profile, herdr, policy, command, clip
     resolver.write_text(f"nameserver {DNS}\n")
     resolver.chmod(0o644)
     gw = None
+    restored = False
     try:
         unset_proxy = [f"--unsetenv={key}" for name in ("http_proxy", "https_proxy", "all_proxy",
                        "no_proxy", "ftp_proxy") for key in (name, name.upper())]
@@ -550,6 +558,8 @@ def session(args, directory, tag, project, profile, herdr, policy, command, clip
             time.sleep(.1)
         else:
             raise RuntimeError(f"Маршрут через herdr0 не готов\n{gateway_tail(log_path, 10)}".rstrip())
+        opencode_state(name, "restore")
+        restored = True
         agents, secrets = addons
         extra_env = []
         if agents:
@@ -589,6 +599,12 @@ exec "$@"'''
                     os.killpg(gw.pid, signal.SIGKILL)
                     gw.wait()
         finally:
+            if restored:
+                try:
+                    opencode_state(name, "save")
+                except (OSError, sp.SubprocessError):
+                    sp.run([*PODMAN, "stop", "--ignore", name], stdout=sp.DEVNULL)
+                    raise RuntimeError(f"Не удалось сохранить состояние OpenCode. Контейнер {name} оставлен для восстановления.") from None
             sp.run([*PODMAN, "rm", "--force", "--ignore", name], check=True, stdout=sp.DEVNULL)
 
 
@@ -753,5 +769,5 @@ if __name__ == "__main__":
         signal.signal(sig, interrupted)
     try:
         sys.exit(main())
-    except (OSError, ValueError, KeyError, RuntimeError, tarfile.TarError, sp.CalledProcessError) as error:
+    except (OSError, ValueError, KeyError, RuntimeError, tarfile.TarError, sp.SubprocessError) as error:
         sys.exit(f"herdr-box: {error}")

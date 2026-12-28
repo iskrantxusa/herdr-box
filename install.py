@@ -168,10 +168,10 @@ def install(bindir, config):
     status("[4/5] Installing launcher and helpers")
     with tempfile.TemporaryDirectory(dir=bindir) as tmp:
         stage = Path(tmp)
-        for name in ("herdr-host", "herdr-clipboard", "herdr-extensions", "herdr-box"):
+        for name in ("herdr-host", "herdr-opencode", "herdr-clipboard", "herdr-extensions", "herdr-box"):
             binary = stage / name
             shutil.copyfile(ROOT / name, binary)
-            binary.chmod(0o644 if name == "herdr-host" else 0o755)
+            binary.chmod(0o644 if name in ("herdr-host", "herdr-opencode") else 0o755)
             binary.replace(bindir / name)
         print(f"  Installed {bindir / 'herdr-box'}", file=sys.stderr)
     status("[5/5] Preparing configuration")

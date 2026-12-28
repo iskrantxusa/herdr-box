@@ -84,6 +84,15 @@ exec "$REAL_GATEWAY" "$@"
             ready()
             before = set(manage("list"))
             assert len(before) == 2
+            def guest(name, script):
+                return sp.check_output(["podman", "--remote=false", "exec", name, "sh", "-ec",
+                                        'cd "$HOME/.local/state/opencode"\n' + script], text=True)
+
+            for name in before:
+                guest(name, """echo "$HOSTNAME" > prompt-history.jsonl
+echo "$HOSTNAME" > /workspace/history-id
+echo '{"favorite":[{"providerID":"demo","modelID":"test"}]}' > model.json
+touch disposable""")
             logs = list(runtime.glob("*/gateway.log"))
             assert len(logs) == 2 and all(log.stat().st_mode & 0o777 == 0o600 for log in logs)
             for project in projects:
@@ -105,6 +114,8 @@ exec "$REAL_GATEWAY" "$@"
             assert not any(log.exists() for log in logs)
             assert (projects[1] / "reloaded").exists()
             assert not after.intersection(manage("list"))
+            for name in manage("list"):
+                guest(name, "cmp prompt-history.jsonl /workspace/history-id; test ! -e disposable; grep -q demo model.json")
             manage("stop")
             assert len(manage("list")) == 1
             manage("stop", "--all")

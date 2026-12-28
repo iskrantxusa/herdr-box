@@ -1,0 +1,103 @@
+"""Run inside the container. Only portable OpenCode state crosses sessions."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+
+PROJECT_FILES = ("session.json", "kv.json", "prompt-history.jsonl", "prompt-stash.jsonl", "frecency.jsonl")
+
+
+def read(path):
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_bytes())
+    if not isinstance(data, dict) or not isinstance(data.get("variant", {}), dict):
+        raise ValueError(f"Invalid OpenCode state in {path}")
+    for key in ("recent", "favorite"):
+        if not isinstance(data.get(key, []), list):
+            raise ValueError(f"Invalid OpenCode {key} in {path}")
+    return data
+
+
+def write(path, source):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        staged = Path(tmp) / path.name
+        if isinstance(source, Path):
+            shutil.copyfile(source, staged)
+        else:
+            staged.write_text(json.dumps(source))
+        staged.replace(path)
+
+
+def merge(base, local, shared):
+    # Apply only edits made since this container started.
+    result = shared.copy()
+    for key in ("favorite", "recent"):
+        before, after = base.get(key, []), local.get(key, [])
+        if before == after:
+            continue
+        current = shared.get(key, [])
+        if key == "favorite":
+            added = [m for m in after if m not in before]
+            result[key] = added + [m for m in current if m not in added and (m not in before or m in after)]
+        else:
+            # OpenCode prepends selected models and keeps at most ten.
+            moved = []
+            for model in after:
+                if after[len(moved):] == [m for m in before if m not in moved][:len(after)-len(moved)]:
+                    break
+                moved.append(model)
+            result[key] = (moved + [m for m in current if m not in moved])[:10]
+    variants = shared.get("variant", {}).copy()
+    old, new = base.get("variant", {}), local.get("variant", {})
+    for key in old.keys() - new.keys():
+        variants.pop(key, None)
+    variants.update({k: v for k, v in new.items() if old.get(k) != v})
+    if variants or old:
+        result["variant"] = variants
+    return result
+
+
+def sync(action):
+    if action not in ("restore", "save", "import"):
+        raise ValueError("Expected restore, save or import")
+    config = Path.home() / ".config"
+    project = config / "herdr/opencode-state"
+    shared = config / "herdr-box/opencode"
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "opencode"
+    restore = action == "restore"
+    src, dst = (project, state) if restore else (state, project)
+    for name in PROJECT_FILES:
+        if (src / name).is_file():
+            write(dst / name, src / name)
+        elif action == "save":
+            (dst / name).unlink(missing_ok=True)
+
+    shared.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(shared, os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        target = shared / "model.json"
+        models = state / "model.json"
+        baseline = state / ".herdr-initial.json"
+        current = read(target)
+        if restore:
+            if current:
+                write(models, current)
+            write(baseline, current)
+        elif models.is_file():
+            local = read(models)
+            base = read(baseline) if action == "save" else {}
+            if local != base:
+                write(target, merge(base, local, current))
+    finally:
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    sync(sys.argv[1])

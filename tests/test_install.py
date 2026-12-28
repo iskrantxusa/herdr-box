@@ -170,7 +170,7 @@ class InstallerTest(unittest.TestCase):
             home = Path(tmp)
             archive = home / "source.tar.gz"
             with tarfile.open(archive, "w:gz") as bundle:
-                for name in ("herdr-box", "herdr-host", "herdr-clipboard", "herdr-extensions",
+                for name in ("herdr-box", "herdr-host", "herdr-opencode", "herdr-clipboard", "herdr-extensions",
                              "config.example.toml", "install.py"):
                     bundle.add(ROOT / name, "herdr-box-main/" + name)
             curl = home / "curl"
@@ -192,6 +192,7 @@ class InstallerTest(unittest.TestCase):
                 self.assertEqual(binary.read_bytes(), (ROOT / name).read_bytes())
                 self.assertTrue(os.access(binary, os.X_OK))
             self.assertEqual((home / ".local/bin/herdr-host").read_bytes(), (ROOT / "herdr-host").read_bytes())
+            self.assertEqual((home / ".local/bin/herdr-opencode").read_bytes(), (ROOT / "herdr-opencode").read_bytes())
             expected = tomllib.loads((ROOT / "config.example.toml").read_text())
             if host["missing_tools"]()[1]:
                 expected["clipboard"] = "off"

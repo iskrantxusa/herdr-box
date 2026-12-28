@@ -379,10 +379,14 @@ OpenCode can take a few seconds to populate its lists. DSH shows configuration o
 | Project edits | The directory where you launched herdr-box |
 | Agent credentials, settings and history | The configured `profile`, shared across projects that select it |
 | Profile copies of bundled extensions | `<profile>/herdr-box/packages` |
+| OpenCode favorites, recent models and variants | `<profile>/herdr-box/opencode/model.json` |
+| OpenCode pinned sessions, prompt history, drafts and file usage | `~/.local/state/herdr-box/projects/<id>/herdr/opencode-state` |
 | Successful setup markers | `<profile>/herdr-box/setup-<name>` |
 | Herdr layout, config and server sockets | `~/.local/state/herdr-box/projects/<id>/herdr` (respects `XDG_STATE_HOME`) |
 
 The project ID uses the resolved project and profile paths. On first launch, only `herdr/config.toml` is copied from the shared profile into the project’s Herdr state. Closing the terminal removes the container. Files outside persistent mounts are disposable.
+
+OpenCode preferences are restored at startup and saved on normal exit, stop or restart. Projects sharing a profile merge model changes at shutdown and see other projects’ changes on their next launch. Server credentials, locks and PTY sockets stay inside each container. Forced container removal can discard unsaved changes. For a fixed default model, set `model` in `<profile>/opencode/opencode.jsonc`.
 
 ## Networking
 
