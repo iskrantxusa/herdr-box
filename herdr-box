@@ -18,6 +18,7 @@ import stat
 import threading
 import subprocess as sp
 import sys
+import tarfile
 import tempfile
 import time
 import tomllib
@@ -25,6 +26,7 @@ import uuid
 from urllib.parse import unquote, urlsplit
 
 PODMAN = ["podman", "--remote=false"]
+HOST = runpy.run_path(str(Path(__file__).resolve().with_name("herdr-host")))
 HOME = "/home/node"
 DNS = "172.30.255.2"
 BASE = """FROM docker.io/library/node:24.24.0-bookworm
@@ -60,10 +62,36 @@ def proxy_outbound(url):
         raise ValueError("proxy: ожидается URL socks5/http/https с адресом и портом") from None
 
 
+def windows_proxy_host():
+    if not HOST["is_wsl"]():
+        raise ValueError("windows.wsl.invalid доступен только в WSL 2")
+    try:
+        mode = sp.check_output(["wslinfo", "--networking-mode"], text=True, timeout=4,
+                               stderr=sp.DEVNULL).strip().lower()
+        if mode == "mirrored":
+            return "127.0.0.1"
+        if mode == "nat":
+            routes = json.loads(sp.check_output(["ip", "-j", "-4", "route", "show", "default", "dev", "eth0"],
+                                                timeout=4, stderr=sp.DEVNULL))
+            gateways = {r.get("gateway") for r in routes}
+            if len(gateways) == 1 and None not in gateways:
+                address = ipaddress.IPv4Address(gateways.pop())
+                ranges = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+                if any(address in ipaddress.ip_network(net) for net in ranges):
+                    return str(address)
+    except (OSError, ValueError, sp.SubprocessError):
+        pass
+    raise ValueError("Не удалось определить адрес Windows. Проверьте wslinfo --networking-mode "
+                     "или укажите IP прокси явно в config.toml")
+
+
 def upstream_for(config, interfaces):
     mode = config.get("network", "proxy")
     if mode == "proxy":
-        return proxy_outbound(config["proxy"])
+        proxy = proxy_outbound(config["proxy"])
+        if interfaces is not None and proxy["server"] == "windows.wsl.invalid":
+            proxy["server"] = windows_proxy_host()
+        return proxy
     if mode != "tunnel":
         raise ValueError("network: допустимы proxy и tunnel")
     source = config.get("tunnel_ip")
@@ -80,7 +108,8 @@ def upstream_for(config, interfaces):
         devices = [i["ifname"] for i in interfaces if "UP" in i["flags"]
                    and any(a.get("local") == source for a in i["addr_info"])]
         if len(devices) != 1:
-            raise ValueError(f"tunnel_ip: ожидался один активный интерфейс с адресом {source}")
+            hint = ". Для VPN, видимого только в Windows, укажите прокси с привязкой к VPN" if HOST["is_wsl"]() else ""
+            raise ValueError(f"tunnel_ip: ожидался один активный интерфейс с адресом {source}{hint}")
         route = sp.run(["ip", "-j", "-4", "route", "get", "1.1.1.1", "from", source], capture_output=True)
         if route.returncode or not any(r.get("dev") == devices[0] for r in json.loads(route.stdout)):
             raise ValueError(f"Нет маршрута от {source} к DNS 1.1.1.1 через {devices[0]}")
@@ -164,6 +193,8 @@ def containerfile(config):
     recipes = config["install"]
     if not isinstance(recipes, dict) or not all(isinstance(s, str) and s.strip() for s in recipes.values()):
         raise ValueError("install: ожидается таблица команд")
+    if "codex" in recipes and "bubblewrap" not in packages:
+        packages = [*packages, "bubblewrap"]
     # JSON exec-form keeps multi-line shell recipes inside a single RUN.
     steps = "".join("RUN " + json.dumps(["/bin/sh", "-ec", s]) + "\n" for s in recipes.values())
     result = (BASE + steps
@@ -183,7 +214,12 @@ def containerfile(config):
     packages = sorted({(p["source"], p["version"]) for a in agents.values() for p in a["plugins"].values()})
     if packages:
         helper = Path(__file__).resolve().with_name("herdr-extensions")
-        result += ("USER root\nRUN install -d -o node -g node /opt/herdr-box/packages\n"
+        result += "USER root\n"
+        if any(source == "npm:@fission-ai/openspec" for source, _ in packages):
+            # Login shells reset PATH. Activation creates the target inside the mounted profile.
+            result += ("RUN if ! command -v openspec >/dev/null; then "
+                       "ln -s /home/node/.config/herdr-box/bin/openspec /usr/local/bin/openspec; fi\n")
+        result += ("RUN install -d -o node -g node /opt/herdr-box/packages\n"
                    "COPY herdr-extensions /opt/herdr-box/prepare\nUSER node\nWORKDIR /home/node\n"
                    "# " + hashlib.sha256(helper.read_bytes()).hexdigest() + "\n")
         for source, version in packages:
@@ -450,7 +486,7 @@ for name, script in json.loads(sys.argv[1]).items():
 
 
 def bridge_mode(clipboard):
-    if clipboard == "off" or not sys.stdin.isatty() or not os.environ.get("DISPLAY"):
+    if clipboard == "off" or not sys.stdin.isatty() or not HOST["display_ready"]():
         return False
     helper = Path(__file__).resolve().with_name("herdr-clipboard")
     missing = runpy.run_path(str(helper))["missing"](clipboard)
@@ -541,8 +577,6 @@ if command -v pi >/dev/null && command -v herdr >/dev/null && [ ! -e "$pi_hook" 
     herdr integration install pi >/dev/null || echo "herdr-box: Pi setup failed. Retry with herdr integration install pi" >&2
 fi
 exec "$@"'''
-        if any(p["source"] == "npm:@fission-ai/openspec" for a in agents.values() for p in a["plugins"].values()):
-            launch = 'export PATH="$PATH:$HOME/.config/herdr-box/bin"\n' + launch
         exec_cmd = [*PODMAN, "exec", *tty, *extra_env, name, "/bin/sh", "-ec", launch, "herdr-box", *command]
         return interactive(args, directory, name, clipboard, bridge, exec_cmd)
     finally:
@@ -558,6 +592,45 @@ exec "$@"'''
             sp.run([*PODMAN, "rm", "--force", "--ignore", name], check=True, stdout=sp.DEVNULL)
 
 
+def check_dns(binary, policy):
+    # A query for example.com via the same DoH server and outbound, without opening a listener.
+    upstream = policy["outbounds"][0]
+    tag = upstream["tag"]
+    probe = dict(outbounds=[upstream], dns=policy["dns"])
+    url = "https://1.1.1.1/dns-query?dns=AAABAAABAAAAAAAAB2V4YW1wbGUDY29tAAABAAE"
+    try:
+        result = sp.run([binary, "tools", "fetch", "-c", "stdin", "-o", tag, url],
+                        input=json.dumps(probe).encode(), capture_output=True, timeout=12)
+    except sp.TimeoutExpired:
+        raise ValueError(f"DNS через {tag}: таймаут. Проверьте доступ к 1.1.1.1:443") from None
+    data = result.stdout
+    if (result.returncode or len(data) < 12 or not data[2] & 0x80 or data[3] & 15
+            or data[6:8] == b"\0\0"):
+        raise ValueError(f"DNS через {tag} недоступен. Проверьте настройки {tag} и доступ к 1.1.1.1:443")
+
+
+def doctor(args, bindir):
+    status = HOST["status"]
+    HOST["wsl_hints"]()
+    HOST["check_project"](Path.cwd())
+    status("[1/4] Checking host dependencies")
+    HOST["check_packages"](fix=args.fix)
+    status("[2/4] Checking rootless Podman")
+    HOST["check_runtime"]()
+    status("[3/4] Checking sing-box")
+    binary = HOST["ensure_gateway"](bindir, fix=args.fix)
+    status("[4/4] Checking network and DNS")
+    config = load_config(args)
+    policy = gateway(config, "", json.loads(sp.check_output(["ip", "-j", "address", "show"])))
+    upstream = policy["outbounds"][0]
+    if upstream["tag"] == "proxy":
+        print(f"  Proxy {upstream['server']}:{upstream['server_port']}", file=sys.stderr)
+    else:
+        print(f"  Tunnel {upstream['bind_interface']}", file=sys.stderr)
+    check_dns(binary, policy)
+    status("Host checks passed. DNS over HTTPS is reachable.", "32")
+
+
 def main():
     # The installer can put sing-box next to the launcher before PATH is updated.
     bindir = Path.home() / ".local/bin"
@@ -566,16 +639,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path(os.environ.get(
         "XDG_CONFIG_HOME", Path.home() / ".config")) / "herdr-box/config.toml")
-    parser.add_argument("action", choices=["run", "build", "list", "logs", "stop", "restart"], default="run", nargs="?")
+    parser.add_argument("action", choices=["run", "build", "list", "logs", "stop", "restart", "doctor"],
+                        default="run", nargs="?")
+    parser.add_argument("--fix", action="store_true", help="предложить установку зависимостей в doctor")
     parser.add_argument("--all", action="store_true", help="все проекты для stop или restart")
-    parser.add_argument("--network", choices=["proxy", "tunnel"], help="режим сети для run")
+    parser.add_argument("--network", choices=["proxy", "tunnel"], help="режим сети для run или doctor")
     args = parser.parse_args()
-    if args.network and args.action != "run":
-        parser.error("--network доступен только для run")
+    if args.network and args.action not in ("run", "doctor"):
+        parser.error("--network доступен для run и doctor")
+    if args.fix and args.action != "doctor":
+        parser.error("--fix доступен только для doctor")
     if args.all and args.action not in ("stop", "restart"):
         parser.error("--all доступен для stop и restart")
+    if os.getuid() == 0:
+        raise ValueError("Запускайте от обычного пользователя")
+    HOST["check_platform"]()
+    if args.action == "doctor":
+        return doctor(args, bindir)
+    if not os.environ.get("XDG_RUNTIME_DIR"):
+        raise ValueError("Не задан XDG_RUNTIME_DIR. Запустите herdr-box doctor")
     if args.action in ("list", "logs", "stop", "restart"):
         return manage(args, Path(os.environ["XDG_RUNTIME_DIR"]).resolve())
+    HOST["check_project"](Path.cwd())
     args.pending = None
     try:
         while True:
@@ -590,15 +675,20 @@ def main():
             args.pending.close()
 
 
-def settings(args):
-    project = Path.cwd().resolve()
+def load_config(args):
     with args.config.open("rb") as f:
         config = tomllib.load(f)
     if args.network:
         config["network"] = args.network
-    clipboard = config.get("clipboard", "manual")
-    if clipboard not in ("manual", "shared", "off"):
+    if config.get("clipboard", "manual") not in ("manual", "shared", "off"):
         raise ValueError("clipboard: допустимы manual, shared и off")
+    return config
+
+
+def settings(args, *, offer_install=False):
+    project = Path.cwd().resolve()
+    config = load_config(args)
+    clipboard = config.get("clipboard", "manual")
     command = strings(config.get("command", ["herdr"]), "command")
     if not command:
         raise ValueError("command: нужна команда запуска")
@@ -612,11 +702,14 @@ def settings(args):
             raise ValueError("Конфиг, установленный лаунчер и XDG_RUNTIME_DIR должны быть вне проекта и профиля")
     if profile.is_relative_to(project) or project.is_relative_to(profile):
         raise ValueError("Проект и профиль должны быть отдельными каталогами")
-    if os.getuid() == 0:
-        raise ValueError("Запускайте от обычного пользователя")
-    for program in (["podman"] if args.action == "build" else ["podman", "sing-box", "ip", "nsenter"]):
-        if not shutil.which(program):
-            raise ValueError(f"Не найдена программа: {program}")
+    required = HOST["RUNTIME_TOOLS" if args.action == "run" else "PODMAN_TOOLS"]
+    missing = [program for program in required if not shutil.which(program)]
+    if missing:
+        if not offer_install:
+            raise ValueError(f"Не найдено: {', '.join(missing)}. Запустите herdr-box doctor --fix")
+        HOST["check_packages"](fix=offer_install)
+    if args.action == "run" and not shutil.which("sing-box"):
+        raise ValueError("Не найден sing-box. Запустите herdr-box doctor --fix")
     recipes = config.get("setup", {})
     if not isinstance(recipes, dict) or not all(
         re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", key) and isinstance(value, str) and value.strip()
@@ -630,7 +723,9 @@ def settings(args):
 
 
 def launch(args):
-    project, profile, config, command, clipboard, runtime, policy, addons = settings(args)
+    # Never ask for sudo in the control thread or during a restart.
+    project, profile, config, command, clipboard, runtime, policy, addons = settings(
+        args, offer_install=args.pending is None and sys.stdin.isatty())
     with tempfile.TemporaryDirectory(prefix="herdr-box-", dir=runtime) as tmp:
         directory = Path(tmp)
         if args.action == "build":
@@ -658,5 +753,5 @@ if __name__ == "__main__":
         signal.signal(sig, interrupted)
     try:
         sys.exit(main())
-    except (OSError, ValueError, KeyError, RuntimeError, sp.CalledProcessError) as error:
+    except (OSError, ValueError, KeyError, RuntimeError, tarfile.TarError, sp.CalledProcessError) as error:
         sys.exit(f"herdr-box: {error}")

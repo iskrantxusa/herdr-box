@@ -1,0 +1,226 @@
+"""Host checks and installation steps shared by the installer and herdr-box doctor."""
+import hashlib
+import importlib.util
+import os
+from pathlib import Path
+import platform
+import re
+import select
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import termios
+
+VERSION = "1.14.8"
+PODMAN_TOOLS = ("podman", "newuidmap", "newgidmap")
+RUNTIME_TOOLS = (*PODMAN_TOOLS, "ip", "nsenter")
+RELEASES = {
+    "x86_64": ("amd64", "6e8f1df4be5a483351e55a2e6ab24e21b7a2c804d2d787a7899c7a969ee9f9b7"),
+    "aarch64": ("arm64", "26f6c5b2d0b5aa6d7397e55dfe594bdcd4cdb2a40e196bbe01c2acacd111fd70"),
+}
+
+
+def is_wsl():
+    return "microsoft" in platform.release().lower() or bool(os.environ.get("WSL_DISTRO_NAME"))
+
+
+def check_platform():
+    if not is_wsl():
+        return
+    if platform.release().lower().endswith("-microsoft"):
+        raise ValueError("WSL 1 is unsupported. Convert this distribution to WSL 2 first (wsl.exe -l -v).")
+    if not os.environ.get("XDG_RUNTIME_DIR"):
+        uid = os.getuid()
+        runtime = Path(f"/run/user/{uid}")
+        if not runtime.exists():
+            runtime = Path(f"/tmp/herdr-box-{uid}")
+            runtime.mkdir(mode=0o700, exist_ok=True)
+        info = runtime.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
+            raise ValueError("WSL 2 needs a private runtime directory. Check XDG_RUNTIME_DIR and systemd.")
+        os.environ["XDG_RUNTIME_DIR"] = str(runtime)
+
+
+def display_ready():
+    display = os.environ.get("DISPLAY")
+    if not display:
+        return False
+    if is_wsl() and display in (":0", ":0.0"):
+        return Path("/tmp/.X11-unix/X0").is_socket()
+    return True
+
+
+def wsl_hints():
+    if not is_wsl():
+        return
+    status("WSL 2  |  Use Linux Podman inside this distribution.")
+    if Path("/proc/1/comm").read_text().strip() != "systemd":
+        print("  systemd is inactive. If Podman fails, see https://learn.microsoft.com/windows/wsl/systemd",
+              file=sys.stderr)
+    if not display_ready():
+        print("  No X11 display. Clipboard integration needs WSLg or an X server.", file=sys.stderr)
+
+
+def check_project(project):
+    if is_wsl() and re.match(r"^/mnt/[a-zA-Z](/|$)", str(project)):
+        print("  For Linux permissions and performance, keep the project under ~/projects.", file=sys.stderr)
+
+
+def status(message, color="36"):
+    if sys.stderr.isatty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb":
+        message = f"\033[1;{color}m{message}\033[0m"
+    print(message, file=sys.stderr, flush=True)
+
+
+def compatible(binary):
+    result = subprocess.run([binary, "version"], capture_output=True, text=True)
+    return (result.returncode == 0
+            and re.search(r"^sing-box version 1\.14\.\d+$", result.stdout, re.M)
+            and re.search(r"^Tags: .*\bwith_gvisor\b", result.stdout, re.M))
+
+
+def download_gateway(stage):
+    arch = platform.machine()
+    if arch not in RELEASES:
+        raise ValueError(f"For {arch}, install sing-box 1.14.x with gVisor on PATH")
+    asset, checksum = RELEASES[arch]
+    package = f"sing-box-{VERSION}-linux-{asset}"
+    archive = stage / "release.tar.gz"
+    url = f"https://github.com/SagerNet/sing-box/releases/download/v{VERSION}/{package}.tar.gz"
+    print(f"  Downloading {package}", file=sys.stderr)
+    progress = "--progress-bar" if sys.stderr.isatty() else "--silent"
+    subprocess.run(["curl", "-fLS", progress, "--retry", "3", "-o", archive, url], check=True)
+    print("  Verifying SHA-256 and gVisor support", file=sys.stderr)
+    with archive.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != checksum:
+            raise ValueError("The sing-box archive failed SHA-256 verification")
+    binary = stage / "sing-box"
+    with tarfile.open(archive, "r:gz") as tar:
+        member = tar.getmember(f"{package}/sing-box")
+        if not member.isfile():
+            raise ValueError("Missing sing-box executable in archive")
+        with tar.extractfile(member) as src, binary.open("wb") as dst:
+            shutil.copyfileobj(src, dst)
+    binary.chmod(0o755)
+    if not compatible(binary):
+        raise ValueError("Downloaded sing-box does not support the required configuration")
+    return binary
+
+
+def prompt(question, timeout=60):
+    if not sys.stderr.isatty():
+        return None
+    try:
+        # With curl | sh, stdin carries the bootstrap script.
+        with open("/dev/tty", "rb", buffering=0) as tty:
+            if os.tcgetpgrp(tty.fileno()) != os.getpgrp():
+                return None
+            suffix = f" ({timeout}s)" if timeout else ""
+            print(f"{question}{suffix} ", end="", file=sys.stderr, flush=True)
+            if not select.select([tty], [], [], timeout)[0]:
+                termios.tcflush(tty, termios.TCIFLUSH)
+                print("\nTimed out, skipping.", file=sys.stderr)
+                return None
+            line = tty.read(4096)
+            return line.decode(errors="replace").strip() if line else None
+    except (OSError, termios.error):
+        # The controlling terminal may be absent or disconnected.
+        return None
+
+
+def confirm(question):
+    return (prompt(question + " [y/N]") or "").lower() in ("y", "yes", "д", "да")
+
+
+def ensure_gateway(bindir, *, install=False, fix=False):
+    local = bindir / "sing-box"
+    gateway = local if local.is_file() else shutil.which("sing-box")
+    if gateway and compatible(gateway):
+        return gateway
+    if os.path.lexists(local):
+        raise ValueError(f"Check {local}. Expected sing-box 1.14.x with gVisor")
+    if not install and not (fix and confirm(f"Download and verify sing-box {VERSION} in {bindir}?")):
+        raise ValueError("Missing sing-box 1.14.x with gVisor. Run herdr-box doctor --fix.")
+    bindir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=bindir) as tmp:
+        download_gateway(Path(tmp)).replace(local)
+    return local
+
+
+def package_command(distro, missing):
+    if distro in ("debian", "ubuntu", "linuxmint"):
+        command = ["sudo", "apt", "install"]
+        uidmap, ip, nsenter, xlib = "uidmap", "iproute2", "util-linux", "python3-xlib"
+    elif distro == "fedora":
+        command = ["sudo", "dnf", "install"]
+        uidmap, ip, nsenter, xlib = "shadow-utils", "iproute", "util-linux-core", "python3-xlib"
+    elif distro == "arch":
+        command = ["sudo", "pacman", "-S", "--needed"]
+        uidmap, ip, nsenter, xlib = "shadow", "iproute2", "util-linux", "python-xlib"
+    else:
+        return []
+    packages = {"newuidmap": uidmap, "newgidmap": uidmap, "ip": ip, "nsenter": nsenter, "Xlib": xlib}
+    return [*command, *dict.fromkeys(packages.get(name, name) for name in missing)]
+
+
+def missing_tools():
+    required = [name for name in (*RUNTIME_TOOLS, "curl", "tar") if not shutil.which(name)]
+    optional = [name for name in ("tmux", "xclip") if not shutil.which(name)]
+    if importlib.util.find_spec("Xlib") is None:
+        optional.append("Xlib")
+    return required, optional
+
+
+def check_packages(*, fix=False):
+    required, optional = missing_tools()
+    if not required and not optional:
+        return True
+    if required:
+        print("Missing required commands:", ", ".join(required), file=sys.stderr)
+    if optional:
+        print("Missing optional X11 clipboard tools:", ", ".join(optional), file=sys.stderr)
+    try:
+        distro = platform.freedesktop_os_release().get("ID")
+    except OSError:
+        distro = None
+    command = package_command(distro, required + optional)
+    if command:
+        print("Suggested command:", *command, file=sys.stderr)
+        if fix and shutil.which("sudo") and shutil.which(command[1]) and confirm("Run this command now?"):
+            # Keep the package manager's own prompts off the bootstrap pipe.
+            with open("/dev/tty", "rb") as tty:
+                result = subprocess.run(command, stdin=tty)
+            if result.returncode:
+                print("Package installation did not complete.", file=sys.stderr)
+            required, optional = missing_tools()
+    if required:
+        hint = "Install the missing commands and retry" if fix else "Run herdr-box doctor --fix"
+        raise ValueError(hint + ": " + ", ".join(required))
+    if optional:
+        print('X11 clipboard unavailable. Use clipboard = "off" until the tools are installed.', file=sys.stderr)
+    return not optional
+
+
+def check_runtime():
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    if not (os.path.isabs(runtime) and os.path.isdir(runtime) and os.access(runtime, os.W_OK | os.X_OK)
+            and os.stat(runtime).st_uid == os.getuid()):
+        raise ValueError("XDG_RUNTIME_DIR must be a writable directory owned by you. Log in as a regular user.")
+    if not os.access("/dev/net/tun", os.R_OK | os.W_OK):
+        raise ValueError("Ask your administrator to enable /dev/net/tun with read and write access for your user.")
+    # Check the effective mappings, including ranges provided by NSS.
+    result = subprocess.run(["podman", "--remote=false", "unshare", "sh", "-ec",
+                             'test "$(id -u)" = 0; cat /proc/self/uid_map; echo gid; cat /proc/self/gid_map'],
+                            capture_output=True, text=True)
+    if result.returncode:
+        raise ValueError("Rootless Podman failed. Check 'podman unshare id' and subuid/subgid ranges.\n"
+                         + result.stderr.strip())
+    uid_map, _, gid_map = result.stdout.partition("gid")
+    for kind, mapping in (("subuid", uid_map), ("subgid", gid_map)):
+        if not any(int(start) <= 1000 < int(start) + int(count)
+                   for start, _, count in (line.split() for line in mapping.splitlines() if line.strip())):
+            raise ValueError(f"Rootless Podman cannot map ID 1000. Ask your administrator to check {kind} ranges.")
+    print("  UID/GID mappings, runtime directory and TUN are ready.", file=sys.stderr)

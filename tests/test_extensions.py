@@ -34,6 +34,8 @@ class ExtensionTest(unittest.TestCase):
             self.assertEqual(options["mcp"], {})
         recipe = box["containerfile"](ENABLED)
         self.assertEqual(recipe.count('"--build"'), 2)
+        self.assertIn("/usr/local/bin/openspec", recipe)
+        self.assertNotIn("/usr/local/bin/openspec", box["containerfile"](dict(ENABLED, agents={})))
         self.assertEqual(recipe, box["containerfile"](dict(ENABLED, agents={"pi": ENABLED["agents"]["pi"]})))
         self.assertNotEqual(recipe, box["containerfile"](dict(ENABLED, agents={})))
         plugins = dict(ENABLED["plugins"])

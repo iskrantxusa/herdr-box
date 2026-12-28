@@ -11,36 +11,43 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 installer = runpy.run_path(str(ROOT / "install.py"))
 module = installer["install"].__globals__
+host = installer["host"]
+checks = host["check_packages"].__globals__
 
 
 class InstallerTest(unittest.TestCase):
     def test_package_commands(self):
         names = ["podman", "newuidmap", "newgidmap", "ip", "nsenter", "Xlib"]
         for distro in ("debian", "ubuntu", "linuxmint"):
-            self.assertEqual(installer["package_command"](distro, names),
+            self.assertEqual(host["package_command"](distro, names),
                              "sudo apt install podman uidmap iproute2 util-linux python3-xlib".split())
-        self.assertEqual(installer["package_command"]("fedora", names),
+        self.assertEqual(host["package_command"]("fedora", names),
                          "sudo dnf install podman shadow-utils iproute util-linux-core python3-xlib".split())
-        self.assertEqual(installer["package_command"]("arch", names),
+        self.assertEqual(host["package_command"]("arch", names),
                          "sudo pacman -S --needed podman shadow iproute2 util-linux python-xlib".split())
-        self.assertEqual(installer["package_command"]("unknown", names), [])
+        self.assertEqual(host["package_command"]("unknown", names), [])
 
     def test_packages_require_consent_and_recheck(self):
         missing = Mock(return_value=(["podman"], ["tmux"]))
         confirm = Mock(return_value=False)
-        with (patch.dict(module, missing_tools=missing, confirm=confirm),
+        with (patch.dict(checks, missing_tools=missing, confirm=confirm),
               patch("platform.freedesktop_os_release", return_value={"ID": "ubuntu"}),
               patch("shutil.which", return_value="/usr/bin/mock"), patch("builtins.open"),
               patch("subprocess.run") as run, patch("sys.stderr")):
             with self.assertRaisesRegex(ValueError, "podman"):
-                installer["check_packages"]()
+                host["check_packages"]()
+            run.assert_not_called()
+            confirm.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "podman"):
+                host["check_packages"](fix=True)
+            confirm.assert_called_once()
             run.assert_not_called()
             confirm.return_value = True
             run.return_value.returncode = 0
             missing.side_effect = [(["podman"], ["tmux"]), ([], ["tmux"]), ([], [])]
-            self.assertFalse(installer["check_packages"]())
+            self.assertFalse(host["check_packages"](fix=True))
             self.assertEqual(run.call_args.args[0], ["sudo", "apt", "install", "podman", "tmux"])
-            self.assertTrue(installer["check_packages"]())
+            self.assertTrue(host["check_packages"]())
             self.assertEqual(run.call_count, 1)
 
     def test_runtime_checks(self):
@@ -49,36 +56,36 @@ class InstallerTest(unittest.TestCase):
               patch("os.access", return_value=True) as access, patch("subprocess.run") as run):
             run.return_value.returncode = 0
             run.return_value.stdout = maps + "gid\n" + maps
-            installer["check_runtime"]()
+            host["check_runtime"]()
             for uid, gid, error in [(maps, "0 1000 1", "subgid"), ("0 1000 1", maps, "subuid")]:
                 run.return_value.stdout = uid + "\ngid\n" + gid
                 with self.assertRaisesRegex(ValueError, error):
-                    installer["check_runtime"]()
+                    host["check_runtime"]()
             run.return_value.returncode = 1
             run.return_value.stderr = "unshare failed"
             with self.assertRaisesRegex(ValueError, "unshare failed"):
-                installer["check_runtime"]()
+                host["check_runtime"]()
             access.side_effect = lambda path, mode: path != "/dev/net/tun"
             with self.assertRaisesRegex(ValueError, "/dev/net/tun"):
-                installer["check_runtime"]()
+                host["check_runtime"]()
             os.environ["XDG_RUNTIME_DIR"] = ""
             with self.assertRaisesRegex(ValueError, "XDG_RUNTIME_DIR"):
-                installer["check_runtime"]()
+                host["check_runtime"]()
 
     def test_wizard(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.toml"
             text = installer["initial_config"](["openspec"]).replace("127.0.0.1", "user:secret@127.0.0.1")
             path.write_text(text)
-            prompt = Mock(side_effect=["1", "", "", "", ""])
-            with patch.dict(module, prompt=prompt), patch("sys.stderr"):
+            prompt = Mock(side_effect=["1", "", "", "", "", ""])
+            with patch.dict(module, prompt=prompt), patch.dict(checks, prompt=prompt), patch("sys.stderr"):
                 installer["configure"](path, True)
                 self.assertNotIn("secret", str(prompt.call_args_list))
                 self.assertEqual(path.read_text(), text)
-                prompt.side_effect = ["1", "tunnel", "bad", "10.8.0.2", "off", "zsh", "n"]
+                prompt.side_effect = ["1", "tunnel", "bad", "10.8.0.2", "off", "zsh", "minimal", "n"]
                 installer["configure"](path, True)
                 self.assertEqual(path.read_text(), text)
-                prompt.side_effect = ["1", "tunnel", "10.8.0.2", "off", "zsh", "y"]
+                prompt.side_effect = ["1", "tunnel", "10.8.0.2", "off", "zsh", "", "y"]
                 installer["configure"](path, True)
             expected = dict(tomllib.loads(text), network="tunnel", tunnel_ip="10.8.0.2",
                             clipboard="off", shell="zsh")
@@ -87,6 +94,17 @@ class InstallerTest(unittest.TestCase):
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             with self.assertRaisesRegex(ValueError, "changed"):
                 installer["save_settings"](path, text, {"shell": "zsh"})
+
+    def test_wizard_package_presets(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("sys.stderr"):
+            path = Path(tmp) / "config.toml"
+            original = installer["initial_config"](["openspec"]).replace('packages = [', 'packages = ["jq",')
+            path.write_text(original)
+            for preset, expected in [("minimal", ["jq"]), ("full", tomllib.loads(original)["packages"])]:
+                answers = Mock(side_effect=["", "", "", "", preset])
+                with patch.dict(module, prompt=answers, confirm=lambda question: True):
+                    installer["wizard"](path, True)
+                self.assertEqual(tomllib.loads(path.read_text()), dict(tomllib.loads(original), packages=expected))
 
     def test_editor_and_skip(self):
         with (patch.dict(module, prompt=Mock(side_effect=[None, "", "2"])),
@@ -128,8 +146,8 @@ class InstallerTest(unittest.TestCase):
 
     def test_existing_gateway_and_config(self):
         choose = Mock(return_value=[])
-        with (tempfile.TemporaryDirectory() as tmp, patch.dict(module, choose_plugins=choose,
-              check_packages=Mock(side_effect=[False, True]), check_runtime=Mock(), configure=Mock())):
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(module, choose_plugins=choose, configure=Mock()),
+              patch.dict(host, check_packages=Mock(side_effect=[False, True]), check_runtime=Mock())):
             bindir = Path(tmp) / "bin"
             bindir.mkdir()
             binary = bindir / "sing-box"
@@ -152,7 +170,8 @@ class InstallerTest(unittest.TestCase):
             home = Path(tmp)
             archive = home / "source.tar.gz"
             with tarfile.open(archive, "w:gz") as bundle:
-                for name in ("herdr-box", "herdr-clipboard", "herdr-extensions", "config.example.toml", "install.py"):
+                for name in ("herdr-box", "herdr-host", "herdr-clipboard", "herdr-extensions",
+                             "config.example.toml", "install.py"):
                     bundle.add(ROOT / name, "herdr-box-main/" + name)
             curl = home / "curl"
             curl.write_text('#!/bin/sh\nfor dest do :; done\ncp "$HOME/source.tar.gz" "$dest"\n')
@@ -172,8 +191,9 @@ class InstallerTest(unittest.TestCase):
                 binary = home / ".local/bin" / name
                 self.assertEqual(binary.read_bytes(), (ROOT / name).read_bytes())
                 self.assertTrue(os.access(binary, os.X_OK))
+            self.assertEqual((home / ".local/bin/herdr-host").read_bytes(), (ROOT / "herdr-host").read_bytes())
             expected = tomllib.loads((ROOT / "config.example.toml").read_text())
-            if installer["missing_tools"]()[1]:
+            if host["missing_tools"]()[1]:
                 expected["clipboard"] = "off"
             self.assertEqual(tomllib.loads((home / ".config/herdr-box/config.toml").read_text()), expected)
 
@@ -183,5 +203,58 @@ class InstallerTest(unittest.TestCase):
             (stage / "release.tar.gz").write_bytes(b"bad download")
             with patch("platform.machine", return_value="x86_64"), patch("subprocess.run"):
                 with self.assertRaisesRegex(ValueError, "SHA-256"):
-                    installer["download_gateway"](stage)
+                    host["download_gateway"](stage)
             self.assertFalse((stage / "sing-box").exists())
+
+    def test_gateway_fix_requires_confirmation(self):
+        with (tempfile.TemporaryDirectory() as tmp, patch("shutil.which", return_value=None),
+              patch.dict(checks, confirm=Mock(return_value=False), download_gateway=Mock())):
+            directory = Path(tmp)
+            with self.assertRaisesRegex(ValueError, "doctor --fix"):
+                host["ensure_gateway"](directory)
+            checks["confirm"].assert_not_called()
+            with self.assertRaisesRegex(ValueError, "sing-box"):
+                host["ensure_gateway"](directory, fix=True)
+            checks["download_gateway"].assert_not_called()
+            checks["confirm"].return_value = True
+            staged = directory / "verified"
+            staged.write_text("test")
+            checks["download_gateway"].return_value = staged
+            binary = host["ensure_gateway"](directory, fix=True)
+            self.assertEqual(binary.read_text(), "test")
+            with patch.dict(checks, compatible=lambda path: False), self.assertRaisesRegex(ValueError, "Check"):
+                host["ensure_gateway"](directory, fix=True)
+            checks["download_gateway"].assert_called_once()
+
+    def test_wsl_runtime_directory(self):
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, XDG_RUNTIME_DIR=""),
+              patch("platform.release", return_value="5.15.0-microsoft-standard-WSL2") as release,
+              patch.dict(checks, Path=lambda path: Path(tmp) / path.lstrip("/"))):
+            root = Path(tmp)
+            (root / "tmp").mkdir()
+            host["check_platform"]()
+            runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+            self.assertEqual(runtime.parent, root / "tmp")
+            self.assertEqual(runtime.stat().st_mode & 0o777, 0o700)
+            os.environ["XDG_RUNTIME_DIR"] = ""
+            runtime.chmod(0o755)
+            with self.assertRaisesRegex(ValueError, "private"):
+                host["check_platform"]()
+            runtime.rmdir()
+            runtime.symlink_to(root)
+            with self.assertRaisesRegex(ValueError, "private"):
+                host["check_platform"]()
+            release.return_value = "4.4.0-19041-Microsoft"
+            with self.assertRaisesRegex(ValueError, "WSL 1"):
+                host["check_platform"]()
+
+    def test_wsl_display_and_project(self):
+        with (patch.dict(checks, is_wsl=lambda: True), patch.dict(os.environ, DISPLAY=":0"),
+              patch.object(Path, "is_socket", return_value=False) as socket, patch("sys.stderr") as err):
+            self.assertFalse(host["display_ready"]())
+            socket.return_value = True
+            self.assertTrue(host["display_ready"]())
+            host["check_project"](Path("/home/dev/app"))
+            err.write.assert_not_called()
+            host["check_project"](Path("/mnt/c/work"))
+            self.assertIn("~/projects", str(err.write.call_args_list))

@@ -4,7 +4,7 @@
 
 **Run a team of coding agents from a single project directory on Linux.**
 
-[Install](#install) · [AI agents](#install-with-an-ai-agent) · [First session](#first-session) · [Commands](#commands) · [Configuration](#configuration) · [Shell](#shell-and-extra-software) · [Interactive setup](#interactive-profile-setup) · [Plugins & MCP](#plugins-skills-and-mcp) · [Networking](#networking) · [Clipboard](#clipboard) · [Tests](#tests)
+[Install](#install) · [WSL 2](#wsl-2) · [AI agents](#install-with-an-ai-agent) · [First session](#first-session) · [Commands](#commands) · [Configuration](#configuration) · [Shell](#shell-and-extra-software) · [Interactive setup](#interactive-profile-setup) · [Plugins & MCP](#plugins-skills-and-mcp) · [Networking](#networking) · [Clipboard](#clipboard) · [Tests](#tests)
 
 </div>
 
@@ -27,7 +27,7 @@ Proxy or VPN ◀────── sing-box ◀──── TUN ─────�
 
 ## Install
 
-Start with Linux and Python 3.11+ at `/usr/bin/python3`. Run the installer as your regular user. It checks [host dependencies](#prerequisites) and asks before installing system packages.
+Start with Linux or [WSL 2](#wsl-2) and Python 3.11+ at `/usr/bin/python3`. Run the installer as your regular user. It checks [host dependencies](#prerequisites) and asks before installing system packages.
 
 ### One-line install
 
@@ -58,7 +58,7 @@ In a checkout, an agent that reads `AGENTS.md` can also handle “Install herdr-
 
 ### First install and updates
 
-Both methods install the launcher and its clipboard and extension helpers in `~/.local/bin`. To keep that directory on your search path in new terminals, add the `export` command to your shell profile.
+Both methods install the launcher and its host, clipboard and extension helpers in `~/.local/bin`. To keep that directory on your search path in new terminals, add the `export` command to your shell profile.
 
 When creating a config, the installer asks separately about [Ponytail and OpenSpec](#plugins-skills-and-mcp). Each prompt has its own **60-second timeout**. Type `y` or `yes` and press Enter to enable that plugin for all four agents. Press Enter to skip it. A timeout leaves that plugin commented out. Without an interactive terminal, both prompts are skipped and both plugins stay disabled.
 
@@ -72,7 +72,7 @@ The installer reports five stages and prints **Installation complete** with the 
 
 | Key | Action |
 | --- | --- |
-| `1` | Run the setup wizard for a proxy or tunnel, clipboard mode and Bash or Zsh. Press Enter to keep a setting. Confirm before saving, or press Ctrl+C to cancel. |
+| `1` | Choose a proxy or tunnel, clipboard mode, Bash or Zsh and extra container packages. Press Enter to keep a setting. Confirm before saving, or press Ctrl+C to cancel. |
 | `2` | Open the host config in `$VISUAL`, `$EDITOR` or an available terminal editor. Use this for proxy credentials and custom recipes. The installer checks TOML syntax when the editor exits. |
 | Enter | Finish without further changes. This is the default after 60 seconds or without a terminal. |
 
@@ -106,6 +106,36 @@ podman unshare id
 
 </details>
 
+### Check and repair an installation
+
+```sh
+herdr-box doctor
+herdr-box doctor --fix
+```
+
+`doctor` checks dependencies, rootless Podman, UID/GID mappings, TUN and sing-box. It then asks `1.1.1.1` for the IPv4 address of `example.com` over HTTPS through the selected proxy or tunnel. It runs without a container, leaves your config alone and exits with a nonzero status on failure. Use `--config PATH` or `--network proxy` / `--network tunnel` to test another route.
+
+`--fix` asks before installing missing packages or downloading a verified sing-box binary. It leaves existing binaries in place. Interactive launches and builds also offer to install missing system tools. Restarts and unattended launches never prompt for sudo.
+
+### WSL 2
+
+Run either [installation method](#install) **in the Linux terminal of an existing WSL 2 distribution**, for example Ubuntu 24.04. Use local Linux Podman. Check your distribution with `wsl.exe -l -v`. WSL 1 lacks the required Linux kernel features.
+
+Edit the existing network settings in `~/.config/herdr-box/config.toml`, then run `herdr-box doctor` in WSL.
+
+| Where the service runs | Settings |
+| --- | --- |
+| Proxy inside WSL | `network = "proxy"` and `proxy = "socks5://127.0.0.1:3128"` |
+| Proxy on Windows | `network = "proxy"` and `proxy = "socks5://windows.wsl.invalid:3128"`. Change the scheme and port as needed. |
+| VPN with a tunnel interface visible in WSL | Use [tunnel mode](#host-tunnel) with the VPN address shown by `ip -4 addr`. |
+| VPN visible only to Windows | Use the Windows proxy setting above. Configure the proxy on Windows to use only the VPN and stop forwarding when the VPN disconnects. WSL cannot enforce this on Windows. |
+
+`windows.wsl.invalid` is a launcher shortcut. The launcher checks `wslinfo --networking-mode` at each start. In [mirrored mode](https://learn.microsoft.com/en-us/windows/wsl/networking#mirrored-mode-networking) it uses `127.0.0.1`. In [NAT mode](https://learn.microsoft.com/en-us/windows/wsl/networking#default-networking-mode-nat) it uses the private IPv4 gateway on `eth0`. A Windows proxy listening only on loopback is unreachable over NAT. Bind it to the WSL-facing address and limit firewall access to WSL. If discovery fails, set the reachable proxy address explicitly. The launcher never falls back to a direct connection.
+
+Keep the project, profile and container storage on the [Linux filesystem](https://learn.microsoft.com/en-us/windows/wsl/filesystems#file-storage-and-performance-across-file-systems), for example under `~/projects`. The clipboard bridge uses [WSLg](https://learn.microsoft.com/en-us/windows/wsl/tutorials/gui-apps) or another X server. Without a display the terminal still works.
+
+If `XDG_RUNTIME_DIR` is unset, herdr-box uses a private `/run/user/<uid>` or creates `/tmp/herdr-box-<uid>` with mode `0700`. If Podman fails and systemd is inactive, follow Microsoft's [systemd guide](https://learn.microsoft.com/en-us/windows/wsl/systemd). The installer leaves Windows settings and `/etc/wsl.conf` untouched.
+
 ## First session
 
 Start your proxy or configure a [host tunnel](#host-tunnel) in `~/.config/herdr-box/config.toml`. Then choose a project.
@@ -124,6 +154,8 @@ The first launch uses Podman’s build network to download the image dependencie
 | DeepSeek Harness (DSH) | `dsh headless "Summarize this project"` |
 | Pi | `pi` |
 
+The `codex` recipe under `[install]` automatically includes `bubblewrap` in the container image. Check it in a pane with `bwrap --version` and `codex sandbox -- /bin/echo OK`.
+
 The launcher installs Herdr’s Pi extension when missing and preserves an existing copy. Run `herdr integration status` to check it. DSH runs as a standalone CLI. Use `dsh headless --help` for options. The launcher does not publish its web interface to the host.
 
 > [!IMPORTANT]
@@ -137,6 +169,8 @@ Use a second host terminal for session management. Save agent work before stoppi
 | Command | Effect |
 | --- | --- |
 | `herdr-box` or `herdr-box run` | Start in the current directory |
+| `herdr-box doctor` | Check the host and test DNS through the configured network |
+| `herdr-box doctor --fix` | Offer to install missing dependencies and repeat the checks |
 | `herdr-box --network tunnel` or `herdr-box --network proxy` | Select the network for this launch and its restarts |
 | `herdr-box --config ~/.config/herdr-box/work.toml` | Start with another configuration |
 | `herdr-box list` | Show projects, profiles, containers and control status |
@@ -171,12 +205,18 @@ direct_allow = []
 clipboard = "manual"
 command = ["herdr"]
 shell = "bash"
-packages = []
+packages = [
+    "ca-certificates", "curl", "fontconfig", "fzf", "git", "unzip",
+    "zsh-autosuggestions", "zsh-syntax-highlighting", "pipx",
+    "shellcheck", "yamllint", "ansible-core", "ansible-lint",
+]
 ```
 
 ### Shell and extra software
 
-**Fresh installs use Bash.** The default build skips both `simple-sexy-zsh` and `neovim-code`. Updating herdr-box preserves your existing shell and install recipes.
+**Fresh installs use Bash.** The default package list includes shell tools, linters and Ansible. Set `packages = []` to skip these extras. The `simple-sexy-zsh` and `neovim-code` recipes remain optional. Updates preserve your existing package list, shell and install recipes.
+
+In the setup wizard, **keep** leaves the package list unchanged. **full** adds missing packages from the list above. **minimal** removes those names and keeps other custom packages. Choose **full** for the optional Zsh and Neovim recipes.
 
 For plain Zsh, set `shell = "zsh"` above `[install]` to install Zsh and select it through `SHELL`. An explicit Herdr `default_shell` takes precedence. Keep `command = ["herdr"]` to start the multiplexer.
 
@@ -213,7 +253,7 @@ The [example config](config.example.toml) includes commented recipes for [simple
 
 Edit `~/.config/herdr-box/config.toml` on the host. If you have an older config, copy the relevant entries from the example. Keep one copy of each table header.
 
-1. Set `shell = "zsh"` above `[install]` and replace `packages = []` with the commented package list. Keep any extra packages you already use.
+1. Set `shell = "zsh"` above `[install]`. If you have an older or customized config, add any missing packages from the [default list](#configuration).
 2. Uncomment `[install_user]` and both recipes, `sexy_zsh` and `neovim-code`. They install Zsh customizations and Neovim in the image and clone the editor configuration.
 3. Uncomment `[setup]` and its `neovim-code` recipe. It downloads plugins and language servers through the runtime gateway on first launch. Remove `--yes` if you want to confirm installation interactively.
 4. Run `herdr-box` from the project directory. For an active session, save your work and run `herdr-box restart`. If you also updated the launcher, run `herdr-box stop && herdr-box` instead.
@@ -282,7 +322,9 @@ plugins = ["ponytail", "openspec"]
 mcp = []
 ```
 
-To keep only OpenSpec in Pi, change its list to `plugins = ["openspec"]`. The other agents keep their selections. The OpenSpec CLI is available throughout the container if any agent selects it. Each agent has its own skill list.
+To keep only OpenSpec in Pi, change its list to `plugins = ["openspec"]`. The other agents keep their selections. Each agent has its own skill list.
+
+Selecting OpenSpec for any agent bundles the CLI from the pinned `@fission-ai/openspec` npm package. The launcher makes it available at `/usr/local/bin/openspec` for all agents and login shells. No separate install script is needed. An existing CLI on the image’s search path takes precedence.
 
 Numeric GitHub versions select tags with a `v` prefix. Other tags are used verbatim. Pin an exact version for npm. Use the plugin’s native name for Codex. The launcher recognizes Codex manifests, OpenCode 2 plugin directories, Pi packages and portable `skills/<name>/SKILL.md` bundles. GitHub releases must be ready to run. The package installer skips npm lifecycle scripts.
 

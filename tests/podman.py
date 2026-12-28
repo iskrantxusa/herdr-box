@@ -11,6 +11,9 @@ SCRIPT = """
 set -eu
 test "$(pwd)" = /workspace
 test "$SHELL" = /bin/bash
+for tool in fzf pipx shellcheck yamllint ansible ansible-lint; do
+    command -v "$tool" >/dev/null
+done
 test "$(id -u)" = 1000
 test -e /sys/class/net/herdr0
 test ! -e "$1"
@@ -23,6 +26,8 @@ test -d "$CODEX_HOME"
 test -d "$XDG_DATA_HOME"
 herdr --version
 codex --version
+bwrap --version
+codex sandbox -- /bin/true
 opencode --version | grep -E '^(opencode )?v?2[.][0-9]+[.][0-9]+'
 dsh --version
 dsh headless --dump-config >/dev/null

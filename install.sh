@@ -9,7 +9,14 @@ install_herdr_box() {
     fi
     for cmd in curl tar /usr/bin/python3; do
         if ! command -v "$cmd" >/dev/null; then
-            echo "Install $cmd to run the bootstrap script." >&2
+            echo "Missing $cmd. The bootstrap needs curl, tar and Python 3.11+ at /usr/bin/python3." >&2
+            if command -v apt >/dev/null; then
+                echo "Suggested command: sudo apt install curl tar python3" >&2
+            elif command -v dnf >/dev/null; then
+                echo "Suggested command: sudo dnf install curl tar python3" >&2
+            elif command -v pacman >/dev/null; then
+                echo "Suggested command: sudo pacman -S --needed curl tar python" >&2
+            fi
             if [ "$cmd" != /usr/bin/python3 ]; then
                 echo "Alternatively, use Git and Python 3.11+:" >&2
                 echo "git clone https://github.com/iskrantxusa/herdr-box.git && cd herdr-box && ./install.py" >&2
@@ -26,7 +33,7 @@ install_herdr_box() {
     if [ -t 2 ]; then progress=--progress-bar; fi
     curl -fSL "$progress" --retry 3 'https://codeload.github.com/iskrantxusa/herdr-box/tar.gz/refs/heads/main' -o "$tmp/source.tar.gz"
     tar -xzf "$tmp/source.tar.gz" -C "$tmp" --strip-components=1 \
-        herdr-box-main/install.py herdr-box-main/herdr-box \
+        herdr-box-main/install.py herdr-box-main/herdr-box herdr-box-main/herdr-host \
         herdr-box-main/herdr-clipboard herdr-box-main/herdr-extensions herdr-box-main/config.example.toml
     /usr/bin/python3 -I "$tmp/install.py"
 }

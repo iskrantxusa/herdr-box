@@ -27,7 +27,10 @@ for line in sys.stdin:
 """
 PROBE = """
 set -eu
-openspec --version
+version=$(openspec --version)
+test -n "$version"
+test "$(bash -lc 'openspec --version')" = "$version"
+test "$(codex sandbox -- bash -lc 'openspec --version')" = "$version"
 for agent in "$PI_CODING_AGENT_DIR" "$CODEX_HOME" "$HOME/.config/opencode" "$DSH_HOME"; do
     test -s "$agent/skills/openspec/SKILL.md"
 done
@@ -67,7 +70,7 @@ def main():
         sp.run(["podman", "--remote=false", "run", "--rm", "-i", "--network=none", "--pull=never",
                 "--user=1000:1000", "--cap-drop=ALL", "-e", "CODEX_HOME=/home/node/.config/codex",
                 "-e", "DSH_HOME=/home/node/.config/dsh", "-e", "PI_CODING_AGENT_DIR=/home/node/.config/pi/agent",
-                tag, "sh", "-ec", 'python3 -I /opt/herdr-box/prepare; PATH="$HOME/.config/herdr-box/bin:$PATH"\n' + PROBE],
+                tag, "sh", "-ec", "python3 -I /opt/herdr-box/prepare\n" + PROBE],
                input=json.dumps(agents), text=True, check=True)
         example = example.replace("mcp = []", 'mcp = ["probe"]')
         example += '\n[mcp.probe]\nenv = ["HERDR_MCP_TEST"]\ncommand = ' + json.dumps(["python3", "-c", SERVER])

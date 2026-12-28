@@ -65,7 +65,13 @@ class LauncherTest(unittest.TestCase):
 
     def test_shell_and_user_install(self):
         build = box["containerfile"]
-        self.assertEqual(build(DEFAULT), build(dict(install=DEFAULT["install"])))
+        self.assertIn("bubblewrap", build(DEFAULT))
+        self.assertEqual(build(DEFAULT), build(dict(DEFAULT, packages=[*DEFAULT["packages"], "bubblewrap"])))
+        self.assertNotIn("bubblewrap", build(dict(install={})))
+        minimal = build(dict(install=DEFAULT["install"]))
+        self.assertEqual(minimal, build(dict(DEFAULT, packages=[])))
+        self.assertNotIn("ansible-lint", minimal)
+        self.assertIn("ansible-lint", build(DEFAULT))
         config = dict(DEFAULT, shell="zsh", packages=["fzf"],
                       install_user={"one": "cd ~\necho ok | cat", "two": "pwd"})
         recipe = build(config)
@@ -96,6 +102,76 @@ class LauncherTest(unittest.TestCase):
         for url in ("direct://host:80", "socks5://host:0", "http://host:abc", "https://host:443/x"):
             with self.subTest(url=url), self.assertRaises(ValueError):
                 box["proxy_outbound"](url)
+
+    def test_windows_proxy_only_when_requested(self):
+        windows = dict(proxy="socks5://name:secret@windows.wsl.invalid:3128")
+        with patch.dict(box["HOST"], is_wsl=lambda: True), patch.object(sp, "check_output") as run:
+            box["upstream_for"](windows, None)
+            self.assertEqual(box["upstream_for"](DEFAULT, [])["server"], "127.0.0.1")
+            run.assert_not_called()
+            run.return_value = "mirrored\n"
+            self.assertEqual(box["upstream_for"](windows, [])["server"], "127.0.0.1")
+            run.side_effect = ["NAT\n", b'[{"gateway":"172.23.96.1"}]']
+            policy = box["gateway"](windows, "", [])
+            proxy = policy["outbounds"][0]
+            self.assertEqual(proxy["server"], "172.23.96.1")
+            self.assertEqual(proxy["password"], "secret")
+            self.assertEqual(policy["route"]["final"], "proxy")
+            self.assertEqual(policy["dns"]["servers"][0]["detour"], "proxy")
+            for replies in ([FileNotFoundError()], ["other"], ["nat", b"[]"],
+                            ["nat", b'[{"gateway":"8.8.8.8"}]'],
+                            ["nat", b'[{"gateway":"10.0.0.1"},{"gateway":"10.0.0.2"}]']):
+                run.side_effect = replies
+                with self.assertRaisesRegex(ValueError, "wslinfo"):
+                    box["upstream_for"](windows, [])
+        with patch.dict(box["HOST"], is_wsl=lambda: False), self.assertRaisesRegex(ValueError, "WSL 2"):
+            box["upstream_for"](windows, [])
+
+    def test_doctor_checks_selected_network_privately(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.toml"
+            path.write_text('network = "tunnel"\nproxy = "http://name:secret@localhost:3128"\n')
+            argv = ["herdr-box", "doctor", "--network", "proxy", "--config", str(path)]
+            with (patch.object(sys, "argv", argv), patch("sys.stderr", new_callable=io.StringIO) as err,
+                  patch.dict(box["HOST"], check_packages=lambda fix: self.assertFalse(fix),
+                             check_runtime=lambda: None, ensure_gateway=lambda bindir, fix: "sing-box"),
+                  patch.object(sp, "check_output", return_value=b"[]"), patch.object(sp, "run") as run):
+                run.return_value = sp.CompletedProcess([], 0, bytes.fromhex("000081800001000100000000"))
+                box["main"]()
+                command = run.call_args.args[0]
+                self.assertEqual(command[command.index("-o") + 1], "proxy")
+                self.assertNotIn("secret", str(command) + err.getvalue())
+                probe = json.loads(run.call_args.kwargs["input"])
+                self.assertEqual([o["tag"] for o in probe["outbounds"]], ["proxy"])
+                self.assertNotIn("inbounds", probe)
+                for bad in (b"", bytes.fromhex("000081820001000000000000")):
+                    run.return_value = sp.CompletedProcess([], 0, bad)
+                    with self.assertRaisesRegex(ValueError, "DNS"):
+                        box["main"]()
+                run.side_effect = sp.TimeoutExpired("sing-box", 12)
+                with self.assertRaisesRegex(ValueError, "таймаут"):
+                    box["main"]()
+
+    def test_fix_only_with_doctor(self):
+        with (patch.object(sys, "argv", ["herdr-box", "run", "--fix"]),
+              patch("sys.stderr"), self.assertRaises(SystemExit) as exit):
+            box["main"]()
+        self.assertEqual(exit.exception.code, 2)
+
+    def test_only_interactive_first_launch_offers_packages(self):
+        argv = ["herdr-box", "build", "--config", str(ROOT / "config.example.toml")]
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, XDG_RUNTIME_DIR=tmp),
+              patch.object(sys, "argv", argv), patch.object(sys.stdin, "isatty", return_value=False) as tty,
+              patch("shutil.which", return_value=None), patch("sys.stdout"),
+              patch.dict(box["launch"].__globals__, image=lambda *args: "test"),
+              patch.dict(box["HOST"], check_packages=lambda fix: installed.append(fix))):
+            installed = []
+            with self.assertRaisesRegex(ValueError, "podman.*doctor --fix"):
+                box["main"]()
+            self.assertEqual(installed, [])
+            tty.return_value = True
+            self.assertEqual(box["main"](), 0)
+            self.assertEqual(installed, [True])
 
     def test_tunnel(self):
         config = dict(DEFAULT, network="tunnel", tunnel_ip="10.8.0.2")
