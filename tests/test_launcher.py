@@ -8,6 +8,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -163,7 +164,7 @@ class LauncherTest(unittest.TestCase):
         with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, XDG_RUNTIME_DIR=tmp),
               patch.object(sys, "argv", argv), patch.object(sys.stdin, "isatty", return_value=False) as tty,
               patch("shutil.which", return_value=None), patch("sys.stdout"),
-              patch.dict(box["launch"].__globals__, image=lambda *args: "test"),
+              patch.dict(box["launch"].__globals__, image=lambda *args, **kwargs: "test"),
               patch.dict(box["HOST"], check_packages=lambda fix: installed.append(fix))):
             installed = []
             with self.assertRaisesRegex(ValueError, "podman.*doctor --fix"):
@@ -172,6 +173,47 @@ class LauncherTest(unittest.TestCase):
             tty.return_value = True
             self.assertEqual(box["main"](), 0)
             self.assertEqual(installed, [True])
+
+    def test_agent_updates(self):
+        steps = box["update_steps"](DEFAULT, None)
+        self.assertEqual([name for name, _ in steps], ["codex", "opencode"])
+        self.assertIn("@opencode/cli@2", steps[1][1])
+        with self.assertRaises(ValueError):
+            box["update_steps"]({"install": {"codex": "echo custom"}}, "codex")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sp, "run") as run:
+            run.return_value.returncode = 0
+            tag = box["image"](DEFAULT, Path(tmp), False, steps[:1])
+            text = (Path(tmp) / "build/Containerfile").read_text()
+            self.assertTrue(text.startswith("FROM " + tag + "\n"))
+            self.assertIn("check_for_update_on_startup = false", text)
+            self.assertIn("npm install -g @openai/codex", text)
+            self.assertNotIn("opencode", text)
+            self.assertEqual(text.count("codex --version"), 2)
+            self.assertIn("--pull=never", run.call_args.args[0])
+
+    def test_tunnel_fallback_requires_confirmed_working_proxy(self):
+        args = SimpleNamespace(action="run", network=None, config=ROOT / "config.example.toml")
+        config = dict(DEFAULT, network="tunnel", tunnel_ip="10.8.0.2")
+        with (patch.object(Path, "cwd", return_value=Path("/tmp/test-workspace")),
+              patch.dict(box["settings"].__globals__, load_config=lambda _: config.copy()),
+              patch("shutil.which", return_value="/usr/bin/test"), patch.object(sp, "check_output", return_value=b"[]"),
+              patch.dict(os.environ, XDG_RUNTIME_DIR="/tmp"), patch("sys.stderr"),
+              patch.dict(box["HOST"], confirm=lambda _: False), patch.object(sp, "run") as probe):
+            with self.assertRaises(box["TunnelUnavailable"]):
+                box["settings"](args)
+            probe.assert_not_called()
+            probe.return_value = sp.CompletedProcess([], 0, bytes.fromhex("000081800001000100000000"))
+            with self.assertRaises(box["TunnelUnavailable"]):
+                box["settings"](args, interactive_start=True)
+            self.assertIsNone(args.network)
+            with patch.dict(box["HOST"], confirm=lambda _: True):
+                probe.return_value.returncode = 1
+                with self.assertRaisesRegex(ValueError, "DNS"):
+                    box["settings"](args, interactive_start=True)
+                probe.return_value.returncode = 0
+                policy = box["settings"](args, interactive_start=True)[6]
+                self.assertEqual(policy["route"]["final"], "proxy")
+                self.assertEqual(args.network, "proxy")
 
     def test_tunnel(self):
         config = dict(DEFAULT, network="tunnel", tunnel_ip="10.8.0.2")

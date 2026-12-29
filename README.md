@@ -179,9 +179,14 @@ Use a second host terminal for session management. Save agent work before stoppi
 | `herdr-box stop` | Ask the current project’s Herdr server to shut down |
 | `herdr-box restart --all` | Restart all managed sessions for this user |
 | `herdr-box stop --all` | Stop all managed sessions for this user |
+| `herdr-box cache` | Show local images, retention reasons and estimated reclaimable space |
+| `herdr-box clean --dry-run` | Preview the same selection without deleting anything |
+| `herdr-box clean` | Review and confirm removal of old herdr-box images |
+| `herdr-box update codex` | Refresh one agent in the local image. Also accepts `opencode`, `pi` and `dsh` |
+| `herdr-box update --all` | Refresh all eligible agent packages in the selected image |
 | `herdr-box build` | Build the image using Podman’s layer cache. Profile setup runs on launch |
 
-Without `--all`, the current directory and selected profile identify the session. Pass the same `--config` if you use a custom profile. A second launch of the same pair is blocked. Different projects can run concurrently.
+For session management without `--all`, the current directory and selected profile identify the session. Pass the same `--config` if you use a custom profile. A second launch of the same pair is blocked. Different projects can run concurrently.
 
 The launcher waits up to 10 seconds for a graceful shutdown. A timeout leaves the container running. The `restart` command waits up to 90 seconds for a reply. If a build or setup takes longer, check the original terminal for progress and prompts before retrying.
 
@@ -192,6 +197,30 @@ The launcher waits up to 10 seconds for a graceful shutdown. A timeout leaves th
 | Network selected with `--network` | Stop the session and launch it with the new flag |
 
 A restart keeps the original launcher process and its environment. If you use a custom profile, pass the same `--config` to both commands.
+
+### Image cleanup
+
+Successful builds and agent updates automatically remove old local herdr-box images. The defaults also apply to existing configs. To disable automatic removal, set `enabled = false` in this table. Manual cleanup still works.
+
+```toml
+[cleanup]
+enabled = true
+keep_images = 2
+```
+
+The two newest tagged builds are kept by default. Images used by running, stopped or external containers, images with multiple tags and builds matching the selected config or other TOML configs in its directory or the default config directory are protected. Keep additional configs in those directories for automatic discovery. An update replaces a tag in place, so the retention count refers to distinct builds and does not guarantee rollback of every package update.
+
+Image sizes include shared layers. The preview counts common layers once and excludes layers needed by retained images. Podman may also release extra copies for user namespace mappings that the preview cannot see. Actual space is measured as the change in free space on the Podman filesystem. Cleanup leaves volumes, profiles and projects untouched.
+
+Standard Codex installs clear the npm cache in the installation layer. For OpenCode 2 the stock recipe lets its installer select the native binary and verifies it with `opencode --version`. Existing cached images pick up these optimizations on rebuild.
+
+### Update agents
+
+Run `herdr-box update codex` on the host. Global npm packages belong to root in the image. An in-pane npm update as `node` can fail with `EACCES`. New builds and updates disable Codex startup update checks in the image unless a system config already exists. Personal settings can override the default.
+
+The command uses the selected config and Podman build network, without mounting a project or profile. It prints versions before and after each update and publishes the local image tag only on success. A missing image requires an initial build. All projects using the same image recipe pick up the change at their next launch. Save work and run `herdr-box restart` in a second terminal to switch an active project.
+
+The standard recipes track Codex and OpenCode 2.x. Exact versions such as the default Pi and DSH versions are skipped. To change a pin or a custom recipe, edit `[install]` and rebuild. A separate `herdr-box build` may reuse older cached versions. Run `update` again to refresh them.
 
 ## Configuration
 
@@ -412,7 +441,7 @@ tunnel_ip = "10.8.0.2"
 
 The host must already route traffic from this address through the tunnel. Check with `ip -4 route get 1.1.1.1 from 10.8.0.2`. The launcher checks the device and route, then binds outgoing IPv4 sockets to both the address and the interface. It does not create a VPN or change host routes. External IPv6 is blocked in this mode.
 
-Keep the `proxy` line to switch back with `herdr-box --network proxy`. Without a CLI override, `network` selects the mode and defaults to `"proxy"`. If the tunnel is unavailable, the launcher refuses to start in tunnel mode. If it goes down, ordinary traffic cannot fall back to another interface or the proxy. Restart the session after reconnecting.
+Keep the `proxy` line to switch back with `herdr-box --network proxy`. Without a CLI override, `network` selects the mode and defaults to `"proxy"`. If the configured tunnel interface or route is missing, an interactive launch checks DNS over the configured proxy and asks before using it for this session and its restarts. Declining, timing out or failing the check stops the launch. Explicit `--network tunnel`, unattended runs and restarts never switch automatically. The config stays unchanged. If it goes down, ordinary traffic cannot fall back to another interface or the proxy. Restart the session after reconnecting.
 
 ### DNS and direct exceptions
 

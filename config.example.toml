@@ -13,6 +13,11 @@ packages = [
     "shellcheck", "yamllint", "ansible-core", "ansible-lint",
 ]
 
+# Only affects local herdr-box images after successful builds and updates.
+[cleanup]
+enabled = true
+keep_images = 2
+
 # Build as root without a terminal, project or profile. Extra apt packages follow.
 [install]
 herdr = '''

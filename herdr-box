@@ -85,6 +85,10 @@ def windows_proxy_host():
                      "или укажите IP прокси явно в config.toml")
 
 
+class TunnelUnavailable(ValueError):
+    pass
+
+
 def upstream_for(config, interfaces):
     mode = config.get("network", "proxy")
     if mode == "proxy":
@@ -109,10 +113,15 @@ def upstream_for(config, interfaces):
                    and any(a.get("local") == source for a in i["addr_info"])]
         if len(devices) != 1:
             hint = ". Для VPN, видимого только в Windows, укажите прокси с привязкой к VPN" if HOST["is_wsl"]() else ""
-            raise ValueError(f"tunnel_ip: ожидался один активный интерфейс с адресом {source}{hint}")
+            candidates = [f"{i['ifname']} {a['local']}" for i in interfaces if "UP" in i["flags"]
+                          and ("POINTOPOINT" in i["flags"] or i["ifname"].startswith(("tun", "wg", "tap", "awg")))
+                          for a in i["addr_info"] if a.get("family") == "inet"]
+            reason = "нет активного интерфейса" if not devices else "несколько интерфейсов"
+            raise TunnelUnavailable(f"tunnel_ip: {reason} с адресом {source}{hint}. "
+                                    f"Туннели: {', '.join(candidates) or 'не найдены'}")
         route = sp.run(["ip", "-j", "-4", "route", "get", "1.1.1.1", "from", source], capture_output=True)
         if route.returncode or not any(r.get("dev") == devices[0] for r in json.loads(route.stdout)):
-            raise ValueError(f"Нет маршрута от {source} к DNS 1.1.1.1 через {devices[0]}")
+            raise TunnelUnavailable(f"Нет маршрута от {source} к DNS 1.1.1.1 через {devices[0]}")
         # Source-based routing can fall back to the main table when the VPN drops.
         upstream["bind_interface"] = devices[0]
     return upstream
@@ -181,7 +190,18 @@ def gateway(config, netns, interfaces):
     }
 
 
-def containerfile(config):
+def compact_recipe(name, recipe):
+    if name == "opencode" and recipe.strip() in (
+        "npm install -g @opencode/cli@2", "npm install -g @opencode/cli@2 && npm cache clean --force"
+    ):
+        # The CLI postinstall selects and verifies the native binary.
+        return "npm install -g --omit=optional @opencode/cli@2 && opencode --version && npm cache clean --force"
+    if name == "codex" and re.fullmatch(r"npm install -g @openai/codex(?:@[a-zA-Z0-9._+-]+)?", recipe.strip()):
+        return recipe.strip() + " && npm cache clean --force"
+    return recipe
+
+
+def containerfile(config, *, compact=False):
     shell = config.get("shell", "bash")
     if shell not in ("bash", "zsh"):
         raise ValueError("shell: допустимы bash и zsh")
@@ -195,6 +215,8 @@ def containerfile(config):
         raise ValueError("install: ожидается таблица команд")
     if "codex" in recipes and "bubblewrap" not in packages:
         packages = [*packages, "bubblewrap"]
+    if compact:
+        recipes = {key: compact_recipe(key, command) for key, command in recipes.items()}
     # JSON exec-form keeps multi-line shell recipes inside a single RUN.
     steps = "".join("RUN " + json.dumps(["/bin/sh", "-ec", s]) + "\n" for s in recipes.values())
     result = (BASE + steps
@@ -228,21 +250,192 @@ def containerfile(config):
     return result
 
 
-def image(config, directory, rebuild):
-    contents = containerfile(config)
-    tag = "localhost/herdr-box:" + hashlib.sha256(contents.encode()).hexdigest()[:24]
+AGENTS = {"codex": "@openai/codex", "opencode": "@opencode/cli",
+          "pi": "@earendil-works/pi-coding-agent", "dsh": "@deepseek-ai/dsh"}
+
+
+def update_steps(config, target):
+    steps = []
+    for name, package in AGENTS.items():
+        if target and name != target:
+            continue
+        recipe = config["install"].get(name, "")
+        pattern = (r"npm install -g (?:--ignore-scripts )?" + re.escape(package)
+                   + r"(?:@([A-Za-z0-9.+_-]+))?(?: && npm cache clean --force)?")
+        match = re.fullmatch(pattern, recipe.strip())
+        if not match:
+            if target:
+                raise ValueError(f"{name}: нужен стандартный npm-рецепт в [install]")
+            print(f"{name}: нет стандартного npm-рецепта, пропуск")
+            continue
+        if re.fullmatch(r"v?\d+\.\d+\.\d+.*", match[1] or ""):
+            print(f"{name}: закреплена версия {match[1]}, для обновления измените [install]")
+            continue
+        steps.append((name, recipe.strip()))
+    return steps
+
+
+IMAGE_PREFIX = "localhost/herdr-box:"
+
+
+def image_tag(config):
+    return IMAGE_PREFIX + hashlib.sha256(containerfile(config).encode()).hexdigest()[:24]
+
+
+def cleanup_settings(config):
+    settings = config.get("cleanup", {})
+    if not isinstance(settings, dict) or settings.keys() - {"enabled", "keep_images"}:
+        raise ValueError("cleanup: допустимы enabled и keep_images")
+    enabled, keep = settings.get("enabled", True), settings.get("keep_images", 2)
+    if type(enabled) is not bool or type(keep) is not int or keep < 1:
+        raise ValueError("cleanup: enabled должен быть флагом, keep_images — целым числом от 1")
+    return enabled, keep
+
+
+def protected_tags(config, path):
+    tags = {image_tag(config)}
+    default = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "herdr-box"
+    for folder in {default, path.absolute().parent}:
+        if not folder.exists():
+            continue
+        for other in folder.iterdir():
+            if other.suffix != ".toml" or other.absolute() == path.absolute():
+                continue
+            with other.open("rb") as stream:
+                candidate = tomllib.load(stream)
+            if "install" in candidate:
+                tags.add(image_tag(candidate))
+    return tags
+
+
+def cache_plan(images, used, protected, keep):
+    rows = []
+    for item in sorted(images, key=lambda x: x["Created"], reverse=True):
+        names = item.get("RepoTags") or []
+        tags = [n for n in names if re.fullmatch(IMAGE_PREFIX + r"[0-9a-f]{24}", n)]
+        if not tags:
+            continue
+        ident = item["Id"].removeprefix("sha256:")
+        if not re.fullmatch("[0-9a-f]{64}", ident):
+            raise ValueError("Podman: некорректный ID образа")
+        reason = ""
+        if ident in used or item.get("Containers", 0) > 0:
+            reason = "контейнер"
+        elif len(names) != 1:
+            reason = "несколько тегов"
+        elif tags[0] in protected:
+            reason = "конфигурация"
+        elif len(rows) < keep:
+            reason = "недавняя сборка"
+        rows.append((tags[0], ident, item["Size"], reason))
+    return rows
+
+
+def estimate_space(images, candidates):
+    # Tree sizes are rounded. Count each layer once and exclude shared ancestors.
+    sizes, retained = {}, set()
+    for item in images:
+        ident = item["Id"].removeprefix("sha256:")
+        tree = sp.check_output([*PODMAN, "image", "tree", ident], text=True)
+        layers = re.findall(r"ID: ([0-9a-f]+)\s+Size:\s*([0-9.]+)\s*([kKMGT]?B)", tree)
+        if not layers:
+            return None
+        for layer, size, unit in layers:
+            sizes[layer] = float(size) * 1000 ** "BKMGT".index(unit.upper()[0])
+            if ident not in candidates:
+                retained.add(layer)
+    return sum(sizes[k] for k in sizes.keys() - retained)
+
+
+def inventory(config, path):
+    protected = protected_tags(config, path)
+    images = json.loads(sp.check_output([*PODMAN, "images", "--format", "json"]))
+    # Podman 4 can return null RepoTags for named images in images --format json.
+    if images:
+        tags = sp.check_output([*PODMAN, "image", "inspect", "--format", "{{.Id}} {{json .RepoTags}}",
+                                *(item["Id"] for item in images)], text=True)
+        names = dict(line.split(" ", 1) for line in tags.splitlines())
+        for item in images:
+            item["RepoTags"] = json.loads(names[item["Id"].removeprefix("sha256:")])
+    ids = sp.check_output([*PODMAN, "ps", "-a", "--external", "--no-trunc", "--format", "{{.ImageID}}"], text=True)
+    used = {value.removeprefix("sha256:") for value in ids.split()}
+    if any(not re.fullmatch("[0-9a-f]{64}", value) for value in used):
+        raise ValueError("Podman: не удалось проверить образы контейнеров")
+    return images, cache_plan(images, used, protected, cleanup_settings(config)[1])
+
+
+def clean_images(config, path, *, preview=False, automatic=False):
+    images, rows = inventory(config, path)
+    candidates = {ident: tag for tag, ident, _, reason in rows if not reason}
+    if not automatic:
+        for tag, ident, size, reason in rows:
+            print(f"{tag}  {ident[:12]}  {size / 2**30:.2f} GiB  {reason or 'к удалению'}")
+        estimate = estimate_space(images, candidates) if candidates else 0
+        amount = "неизвестно" if estimate is None else f"~{estimate / 2**30:.2f} GiB"
+        print(f"К удалению: {len(candidates)}, оценка без общих слоёв: {amount}", flush=True)
+    if preview or not candidates:
+        return
+    if not automatic and not HOST["confirm"]("Удалить перечисленные старые образы herdr-box?"):
+        return
+    root = sp.check_output([*PODMAN, "info", "--format", "{{.Store.GraphRoot}}"], text=True).strip()
+    before = shutil.disk_usage(root).free
+    _, fresh = inventory(config, path)
+    removed = failed = 0
+    for tag, ident, _, reason in fresh:
+        if reason or candidates.get(ident) != tag:
+            continue
+        result = sp.run([*PODMAN, "image", "rm", ident], capture_output=True, text=True)
+        if result.returncode:
+            # Podman may remove the tag, then fail to prune an in-use parent layer.
+            if sp.run([*PODMAN, "image", "exists", tag]).returncode != 1:
+                print(result.stderr.strip(), file=sys.stderr)
+                failed += 1
+                continue
+            print(f"herdr-box: тег {tag} удалён, часть слоёв сохранена", file=sys.stderr)
+        removed += 1
+    delta = (shutil.disk_usage(root).free - before) / 2**30
+    print(f"herdr-box: удалено тегов: {removed}, изменение свободного места: {delta:+.2f} GiB", file=sys.stderr)
+    if failed:
+        raise RuntimeError(f"Не удалось удалить образов: {failed}")
+
+
+def image(config, directory, rebuild, updates=(), *, config_path=None):
+    automatic, _ = cleanup_settings(config)
+    tag = image_tag(config)
     exists = sp.run([*PODMAN, "image", "exists", tag]).returncode
     if exists not in (0, 1):
         raise RuntimeError("Podman не смог проверить локальный образ")
-    if rebuild or exists == 1:
-        context = directory / "build"
-        context.mkdir()
-        (context / "Containerfile").write_text(contents)
-        if "\nCOPY herdr-extensions " in contents:
-            helper = context / "herdr-extensions"
-            shutil.copyfile(Path(__file__).resolve().with_name("herdr-extensions"), helper)
-            helper.chmod(0o644)
-        sp.run([*PODMAN, "build", "--http-proxy=false", "-t", tag, str(context)], check=True)
+    if not rebuild and exists == 0 and not updates:
+        return tag
+    # Compact stock npm installs without invalidating existing config-derived tags.
+    contents = f"FROM {tag}\n" if updates and exists == 0 else containerfile(config, compact=True)
+    if updates:
+        # Bypass the cache for the selected recipes only. Publish the tag after validation.
+        contents += f"USER node\nWORKDIR /tmp\nRUN echo refresh-{uuid.uuid4().hex}\n"
+        for name, recipe in updates:
+            recipe = compact_recipe(name, recipe)
+            probe = f'home=$(mktemp -d) && HOME="$home" {name} --version && rm -rf -- "$home"'
+            contents += (f"RUN echo 'Before {name}' && {probe}\nUSER root\n"
+                         + "RUN " + json.dumps(["/bin/sh", "-ec", "export HOME=/root; " + recipe])
+                         + f"\nUSER node\nRUN echo 'After {name}' && {probe}\n")
+    # Keep existing image tags usable until the next explicit build or update.
+    if "codex" in config["install"]:
+        contents += ("USER root\nRUN mkdir -p /etc/codex && (test -e /etc/codex/config.toml || "
+                   "echo 'check_for_update_on_startup = false' > /etc/codex/config.toml)\nUSER node\n")
+    context = directory / "build"
+    context.mkdir()
+    (context / "Containerfile").write_text(contents)
+    if "\nCOPY herdr-extensions " in contents:
+        helper = context / "herdr-extensions"
+        shutil.copyfile(Path(__file__).resolve().with_name("herdr-extensions"), helper)
+        helper.chmod(0o644)
+    flags = ["--pull=never"] if updates and exists == 0 else []
+    sp.run([*PODMAN, "build", "--http-proxy=false", *flags, "-t", tag, str(context)], check=True)
+    if automatic and config_path:
+        try:
+            clean_images(config, config_path, automatic=True)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, sp.SubprocessError) as error:
+            print(f"herdr-box: ошибка автоочистки: {error}", file=sys.stderr)
     return tag
 
 
@@ -655,17 +848,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path(os.environ.get(
         "XDG_CONFIG_HOME", Path.home() / ".config")) / "herdr-box/config.toml")
-    parser.add_argument("action", choices=["run", "build", "list", "logs", "stop", "restart", "doctor"],
+    parser.add_argument("action", choices=["run", "build", "list", "logs", "stop", "restart", "doctor", "update", "cache", "clean"],
                         default="run", nargs="?")
+    parser.add_argument("agent", nargs="?", choices=list(AGENTS))
+    parser.add_argument("--dry-run", action="store_true", help="показать кандидатов для clean")
     parser.add_argument("--fix", action="store_true", help="предложить установку зависимостей в doctor")
-    parser.add_argument("--all", action="store_true", help="все проекты для stop или restart")
+    parser.add_argument("--all", action="store_true", help="все проекты для stop/restart или все агенты для update")
     parser.add_argument("--network", choices=["proxy", "tunnel"], help="режим сети для run или doctor")
     args = parser.parse_args()
     if args.network and args.action not in ("run", "doctor"):
         parser.error("--network доступен для run и doctor")
+    if args.dry_run and args.action != "clean":
+        parser.error("--dry-run доступен только для clean")
     if args.fix and args.action != "doctor":
         parser.error("--fix доступен только для doctor")
-    if args.all and args.action not in ("stop", "restart"):
+    if args.action == "update":
+        if bool(args.agent) == args.all:
+            parser.error("укажите одного агента или --all")
+    elif args.agent:
+        parser.error("агент указывается только для update")
+    elif args.all and args.action not in ("stop", "restart"):
         parser.error("--all доступен для stop и restart")
     if os.getuid() == 0:
         raise ValueError("Запускайте от обычного пользователя")
@@ -674,6 +876,18 @@ def main():
         return doctor(args, bindir)
     if not os.environ.get("XDG_RUNTIME_DIR"):
         raise ValueError("Не задан XDG_RUNTIME_DIR. Запустите herdr-box doctor")
+    if args.action in ("cache", "clean"):
+        clean_images(load_config(args), args.config, preview=args.dry_run or args.action == "cache")
+        return 0
+    if args.action == "update":
+        config = load_config(args)
+        containerfile(config)
+        updates = update_steps(config, args.agent)
+        if updates:
+            with tempfile.TemporaryDirectory(dir=os.environ["XDG_RUNTIME_DIR"]) as tmp:
+                image(config, Path(tmp), False, updates, config_path=args.config)
+            print("Образ обновлён. Для работающих проектов выполните herdr-box restart.")
+        return 0
     if args.action in ("list", "logs", "stop", "restart"):
         return manage(args, Path(os.environ["XDG_RUNTIME_DIR"]).resolve())
     HOST["check_project"](Path.cwd())
@@ -701,7 +915,7 @@ def load_config(args):
     return config
 
 
-def settings(args, *, offer_install=False):
+def settings(args, *, interactive_start=False):
     project = Path.cwd().resolve()
     config = load_config(args)
     clipboard = config.get("clipboard", "manual")
@@ -721,9 +935,9 @@ def settings(args, *, offer_install=False):
     required = HOST["RUNTIME_TOOLS" if args.action == "run" else "PODMAN_TOOLS"]
     missing = [program for program in required if not shutil.which(program)]
     if missing:
-        if not offer_install:
+        if not interactive_start:
             raise ValueError(f"Не найдено: {', '.join(missing)}. Запустите herdr-box doctor --fix")
-        HOST["check_packages"](fix=offer_install)
+        HOST["check_packages"](fix=interactive_start)
     if args.action == "run" and not shutil.which("sing-box"):
         raise ValueError("Не найден sing-box. Запустите herdr-box doctor --fix")
     recipes = config.get("setup", {})
@@ -734,18 +948,29 @@ def settings(args, *, offer_install=False):
         raise ValueError("setup: ожидается таблица команд с именами из букв A-Z, a-z, цифр, _ и -")
     containerfile(config)
     interfaces = json.loads(sp.check_output(["ip", "-j", "address", "show"])) if args.action == "run" else None
-    policy = gateway(config, "", interfaces)
+    try:
+        policy = gateway(config, "", interfaces)
+    except TunnelUnavailable as error:
+        if not interactive_start or args.network or not config.get("proxy") or not sys.stderr.isatty():
+            raise
+        print(f"herdr-box: {error}", file=sys.stderr)
+        policy = gateway(dict(config, network="proxy"), "", interfaces)
+        check_dns("sing-box", policy)
+        proxy = policy["outbounds"][0]
+        if not HOST["confirm"](f"Прокси {proxy['server']}:{proxy['server_port']} доступен. Использовать для этой сессии?"):
+            raise
+        args.network = config["network"] = "proxy"
     return project, profile, config, command, clipboard, runtime, policy, extensions(config, check_env=args.action == "run")
 
 
 def launch(args):
     # Never ask for sudo in the control thread or during a restart.
     project, profile, config, command, clipboard, runtime, policy, addons = settings(
-        args, offer_install=args.pending is None and sys.stdin.isatty())
+        args, interactive_start=args.pending is None and sys.stdin.isatty())
     with tempfile.TemporaryDirectory(prefix="herdr-box-", dir=runtime) as tmp:
         directory = Path(tmp)
         if args.action == "build":
-            print(image(config, directory, True))
+            print(image(config, directory, True, config_path=args.config))
             return 0
         if not os.access("/dev/net/tun", os.R_OK | os.W_OK):
             raise RuntimeError("Нет доступа к /dev/net/tun")
@@ -757,7 +982,7 @@ def launch(args):
             except BlockingIOError:
                 raise RuntimeError(f"Herdr уже запущен для {project} с этим профилем") from None
             herdr = init_herdr(state, profile)
-            tag = image(config, directory, False)
+            tag = image(config, directory, False, config_path=args.config)
             return session(args, directory, tag, project, profile, herdr, policy, command, clipboard, addons,
                            config)
 

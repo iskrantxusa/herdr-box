@@ -57,7 +57,7 @@ exit 1
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
-        example = runpy.run_path(str(ROOT / "install.py"))["initial_config"](["ponytail", "openspec"])
+        example = runpy.run_path(str(ROOT / "install.py"))["initial_config"](["ponytail", "openspec"]).replace("enabled = true", "enabled = false")
         example = example.replace("~/.local/share/herdr-box/profile", str(base / "profile"))
         if len(sys.argv) > 1:
             example = "tunnel_ip = " + json.dumps(sys.argv[1]) + "\n" + example.replace('network = "proxy"', 'network = "tunnel"')
