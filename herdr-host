@@ -106,8 +106,10 @@ def check_project(project):
         print("  For Linux permissions and performance, keep the project under ~/projects.", file=sys.stderr)
 
 
-def color_terminal():
-    return sys.stderr.isatty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
+def color_terminal(stream=None):
+    if stream is None:
+        stream = sys.stderr
+    return stream.isatty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
 
 
 def status(message, color="36"):

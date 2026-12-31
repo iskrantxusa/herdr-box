@@ -181,6 +181,8 @@ The launcher installs Herdr’s Pi extension when missing and preserves an exist
 
 ## Commands
 
+Run `herdr-box --help` for the command list, compatible flags and examples. Use `herdr-box update --help` or `herdr-box help update` for one command. A green ✓ marks a valid example and a red × marks a conflicting combination. The symbols remain visible in plain text when you redirect output or set `NO_COLOR=1`.
+
 Use a second host terminal for session management. Save agent work before stopping or restarting.
 
 | Command | Effect |

@@ -21,6 +21,7 @@ import subprocess as sp
 import sys
 import tarfile
 import tempfile
+import textwrap
 import time
 import tomllib
 import uuid
@@ -943,36 +944,164 @@ def doctor(args, bindir):
     status("Host checks passed. DNS over HTTPS is reachable.", "32")
 
 
-def main():
-    # The installer can put sing-box next to the launcher before PATH is updated.
-    bindir = Path.home() / ".local/bin"
-    if Path(__file__).resolve().parent == bindir.resolve() and (bindir / "sing-box").is_file():
-        os.environ["PATH"] = str(bindir) + os.pathsep + os.environ.get("PATH", os.defpath)
-    parser = argparse.ArgumentParser(description=__doc__)
+COMMANDS = {
+    "run": ("[--network РЕЖИМ]", "Открыть текущую папку как /workspace"),
+    "doctor": ("[--network РЕЖИМ] [--fix]", "Проверить хост, Podman, сеть и DNS"),
+    "list": ("", "Показать все активные сессии"),
+    "logs": ("", "Последние 100 строк журнала сети и буфера"),
+    "stop": ("[--all]", "Завершить текущую сессию или все"),
+    "restart": ("[--all]", "Перечитать конфиг и перезапустить Herdr"),
+    "build": ("", "Собрать образ по рецептам из конфига"),
+    "update": ("(АГЕНТ | --all)", "Обновить одного агента или всех в образе"),
+    "cache": ("", "Оценить, сколько места можно освободить"),
+    "clean": ("[--dry-run]", "Удалить старые образы после подтверждения"),
+}
+
+
+def show_help(action):
+    color = HOST["color_terminal"](sys.stdout)
+    width = max(28, min(94, shutil.get_terminal_size().columns - 1))
+
+    def paint(text, style):
+        return f"\033[{style}m{text}\033[0m" if color else text
+
+    def section(title):
+        rule = "─" * (width - len(title) - 6)
+        print("\n" + paint("  ━━ " + title, "1;38;5;208") + paint(" " + rule, "2;38;5;81"))
+
+    def note(text):
+        for line in textwrap.wrap(text, width - 5, break_on_hyphens=False):
+            print(paint("  │  ", "2;38;5;81") + line)
+
+    def row(syntax, meaning, mark=None):
+        prefix = "  " if not mark else paint(mark, "38;5;82" if mark == "✓" else "38;5;203") + " "
+        stacked = width < 72 or len(syntax) > 32
+        indent = " " * (4 if stacked else 36)
+        labels = []
+        for line in textwrap.wrap(syntax, width - 2, break_on_hyphens=False):
+            word, space, args = line.partition(" ")
+            labels.append(paint(word, "1;38;5;81") + space + paint(args, "38;5;81"))
+        gap = "\n" + indent if stacked else " " * (len(indent) - len(syntax) - 2)
+        lines = textwrap.wrap(meaning, width - len(indent), break_on_hyphens=False)
+        print(prefix + "\n  ".join(labels) + gap + ("\n" + indent).join(lines))
+
+    def group(title, *names):
+        if action and action not in names:
+            return False
+        section(title)
+        for name in names:
+            if not action or name == action:
+                options, description = COMMANDS[name]
+                row(f"{name} {options}".rstrip(), description)
+        return True
+
+    print(" " + paint(" herdr-box ", "1;38;5;16;48;5;208") + paint("  " + (action or "Herdr в Podman"), "1;38;5;81"))
+    if not action:
+        print(textwrap.fill("herdr-box [--config ФАЙЛ] [-v] [КОМАНДА …]", width,
+                            initial_indent="  ", subsequent_indent="  "))
+        note("По умолчанию — run. Параметры в [ ] необязательны.")
+
+    if group("Запуск и проверка", "run", "doctor"):
+        note("РЕЖИМ — proxy или tunnel. Выбор не меняет конфиг.")
+        if action != "run":
+            note("--fix предложит установить недостающие зависимости.")
+
+    if group("Сессии", "list", "logs", "stop", "restart") and action != "list":
+        note("Сессию определяют текущая папка и профиль из конфига.")
+        if action != "logs":
+            note("--all выбирает все сессии пользователя. Сначала сохраните работу.")
+
+    if group("Образы и агенты", "build", "update", "cache", "clean"):
+        if action in (None, "update"):
+            note(f"АГЕНТ — {', '.join(AGENTS)}. Закреплённые версии пропускаются.")
+        if action in (None, "clean"):
+            note("--dry-run покажет кандидатов на удаление без изменений.")
+
+    section("Общие параметры")
+    if action != "list":
+        row("--config ФАЙЛ", "Использовать другой файл TOML")
+    row("-v, --verbose", "Подробная диагностика в stderr")
+    row("-h, --help", "Общая справка или КОМАНДА --help")
+    if action in (None, "stop", "restart"):
+        note("--config не ограничивает выбор для list, stop --all и restart --all.")
+
+    section("Примеры")
+    for name, example, meaning in (
+        ("run", "--network tunnel", "Запуск через туннель"),
+        ("run", "--config ~/work.toml", "Запуск с другим конфигом"),
+        ("doctor", "doctor --fix -v", "Проверить и предложить исправления"),
+        ("list", "list", "Все запущенные проекты"),
+        ("logs", "logs", "Журнал текущей сессии"),
+        ("stop", "stop", "Остановить только текущую сессию"),
+        ("restart", "restart --all", "Перезапустить все сессии"),
+        ("build", "build -v", "Полный вывод сборки"),
+        ("cache", "cache", "Размеры образов и причины хранения"),
+        ("clean", "clean --dry-run", "Предпросмотр очистки"),
+        ("update", "update codex", "Обновить только Codex"),
+        ("update", "update --all", "Обновить всех подходящих агентов"),
+    ):
+        if name == action or (not action and name in ("run", "doctor", "restart", "clean", "update")):
+            row("herdr-box " + example, meaning, "✓")
+    if action in (None, "update"):
+        row("herdr-box update codex --all", "Имя агента и --all несовместимы", "×")
+
+
+class LauncherParser(argparse.ArgumentParser):
+    def error(self, message):
+        mark = "\033[38;5;203m×\033[0m" if HOST["color_terminal"](sys.stderr) else "×"
+        self.exit(2, f"{mark} herdr-box  {diagnostic(message)}\n  Справка   herdr-box --help\n")
+
+
+def parse_args(argv):
+    parser = LauncherParser(add_help=False)
+    parser.add_argument("-h", "--help", action="store_true")
     parser.add_argument("--config", type=Path, default=Path(os.environ.get(
         "XDG_CONFIG_HOME", Path.home() / ".config")) / "herdr-box/config.toml")
-    parser.add_argument("action", choices=["run", "build", "list", "logs", "stop", "restart", "doctor", "update", "cache", "clean"],
-                        default="run", nargs="?")
-    parser.add_argument("agent", nargs="?", choices=list(AGENTS))
-    parser.add_argument("-v", "--verbose", action="store_true", help="подробная диагностика в stderr")
-    parser.add_argument("--dry-run", action="store_true", help="показать кандидатов для clean")
-    parser.add_argument("--fix", action="store_true", help="предложить установку зависимостей в doctor")
-    parser.add_argument("--all", action="store_true", help="все проекты для stop/restart или все агенты для update")
-    parser.add_argument("--network", choices=["proxy", "tunnel"], help="режим сети для run или doctor")
-    args = parser.parse_args()
-    if args.network and args.action not in ("run", "doctor"):
-        parser.error("--network доступен для run и doctor")
+    parser.add_argument("action", nargs="?")
+    parser.add_argument("agent", nargs="?")
+    parser.add_argument("-v", "--verbose", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--fix", action="store_true")
+    parser.add_argument("--all", action="store_true")
+    parser.add_argument("--network")
+    if argv[:1] == ["help"]:
+        argv = ["--help", *argv[1:]]
+    args, extra = parser.parse_known_intermixed_args(argv)
+    if extra:
+        parser.error(f"Неизвестный аргумент {extra[0]!r}")
+    if args.action is not None and args.action not in COMMANDS:
+        parser.error(f"Нет команды {args.action!r}. Доступны {', '.join(COMMANDS)}")
+    if args.help:
+        show_help(args.action)
+        parser.exit()
+    args.action = args.action or "run"
+    if args.network is not None:
+        if args.action not in ("run", "doctor"):
+            parser.error("--network доступен для run и doctor")
+        if args.network not in ("proxy", "tunnel"):
+            parser.error("--network принимает proxy или tunnel")
     if args.dry_run and args.action != "clean":
         parser.error("--dry-run доступен только для clean")
     if args.fix and args.action != "doctor":
         parser.error("--fix доступен только для doctor")
     if args.action == "update":
-        if bool(args.agent) == args.all:
-            parser.error("укажите одного агента или --all")
-    elif args.agent:
-        parser.error("агент указывается только для update")
+        if (args.agent is not None) == args.all:
+            parser.error("для update укажите либо одного агента, либо --all")
+        if args.agent is not None and args.agent not in AGENTS:
+            parser.error(f"для update доступны агенты {', '.join(AGENTS)}")
+    elif args.agent is not None:
+        parser.error(f"{args.action} не принимает аргумент {args.agent!r}")
     elif args.all and args.action not in ("stop", "restart"):
-        parser.error("--all доступен для stop и restart")
+        parser.error("--all доступен для stop, restart и update")
+    return args
+
+
+def main():
+    args = parse_args(sys.argv[1:])
+    # The installer can put sing-box next to the launcher before PATH is updated.
+    bindir = Path.home() / ".local/bin"
+    if Path(__file__).resolve().parent == bindir.resolve() and (bindir / "sing-box").is_file():
+        os.environ["PATH"] = str(bindir) + os.pathsep + os.environ.get("PATH", os.defpath)
     if os.getuid() == 0:
         raise ValueError("Запускайте от обычного пользователя")
     detail(args, f"{args.action}, конфиг {args.config}")
