@@ -40,9 +40,9 @@ install_herdr_box() {
     trap 'exit 1' HUP INT TERM
     if [ -t 2 ] && [ -z "${NO_COLOR+x}" ] && [ "${TERM:-}" != dumb ]; then
         while :; do
-            for gap in '' '  ' '    '; do
-                printf '\r\033[KDownloading herdr-box %s\033[38;5;208m● ● ●\033[0m' "$gap" >&2
-                sleep 0.18
+            for tip in ⠁ ⠃ ⠇ ⡇ ⡏ ⡟ ⡿ ⣿; do
+                printf '\r\033[K\033[38;5;208m%s\033[0m Downloading herdr-box' "$tip" >&2
+                sleep 0.09
             done
         done &
         spinner=$!
@@ -54,7 +54,10 @@ install_herdr_box() {
         cat "$tmp/curl.log" >&2
         exit 1
     fi
-    stop_progress
+    if [ -n "$spinner" ]; then
+        stop_progress
+        printf '\033[38;5;208m█\033[0m ' >&2
+    fi
     echo "Downloaded herdr-box." >&2
     tar -xzf "$tmp/source.tar.gz" -C "$tmp" --strip-components=1 \
         herdr-box-main/install.py herdr-box-main/herdr-box herdr-box-main/herdr-host herdr-box-main/herdr-opencode \

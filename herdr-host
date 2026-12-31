@@ -122,40 +122,54 @@ def progress(label):
     done = threading.Event()
     lock = threading.Lock()
 
-    def show(text, *, stage=False):
-        nonlocal label
+    frames = "⠁⠃⠇⡇⡏⡟⡿⣿"
+    completed = 0
+
+    def draw(tip):
+        width = max(1, shutil.get_terminal_size().columns - 1)
+        bar = "█" * min(completed, width - 1) + tip
+        caption = (" " + label)[:width - len(bar)]
+        print(f"\r\033[K\033[38;5;208m{bar}\033[0m{caption}", end="", file=sys.stderr, flush=True)
+
+    def show(text, *, step=None):
+        nonlocal label, completed
         with lock:
+            if step is not None:
+                completed = max(completed, step - 1)
+                label = text
             if animated:
+                if step is not None:
+                    draw(frames[0])
+                    return
                 print("\r\033[K", end="", file=sys.stderr)
-                if label:
-                    print(label, file=sys.stderr, flush=True)
-                label = text if stage else ""
-            if not animated or not stage:
-                print(text, file=sys.stderr, flush=True)
+            print(text, file=sys.stderr, flush=True)
 
     def animate():
         frame = 0
         while not done.is_set():
             with lock:
-                width = max(0, shutil.get_terminal_size().columns - 11)
-                dots = "  " * frame + "● ● ●" + "  " * (2 - frame)
-                print(f"\r\033[K{label[:width]} \033[38;5;208m{dots}\033[0m",
-                      end="", file=sys.stderr, flush=True)
-            frame = (frame + 1) % 3
-            done.wait(.18)
+                draw(frames[frame])
+            frame = (frame + 1) % len(frames)
+            done.wait(.09)
 
     if animated:
         worker = threading.Thread(target=animate, daemon=True)
         worker.start()
     else:
         print(label, file=sys.stderr, flush=True)
+    success = False
     try:
         yield show
+        success = True
     finally:
         if animated:
             done.set()
             worker.join()
-            print("\r\033[K" + label, end="\n" if label else "", file=sys.stderr, flush=True)
+            if success:
+                draw("█")
+                print(file=sys.stderr)
+            else:
+                print("\r\033[K" + label, file=sys.stderr, flush=True)
 
 
 def compatible(binary):
@@ -176,8 +190,8 @@ def download_gateway(stage):
     with progress(f"  Downloading {package}"):
         result = subprocess.run(["curl", "-fsSL", "--retry", "3", "-o", archive, url],
                                 stderr=subprocess.PIPE, text=True, errors="replace")
-    if result.returncode:
-        raise ValueError(f"sing-box download failed ({result.returncode}): {result.stderr.strip()}")
+        if result.returncode:
+            raise ValueError(f"sing-box download failed ({result.returncode}): {result.stderr.strip()}")
     print("  Verifying SHA-256 and gVisor support", file=sys.stderr)
     with archive.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != checksum:

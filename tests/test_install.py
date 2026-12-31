@@ -24,7 +24,7 @@ class InstallerTest(unittest.TestCase):
                   patch.object(err, "isatty", return_value=True)):
                 with self.assertRaises(KeyboardInterrupt):
                     with host["progress"]("Fetching") as show:
-                        show("Installing", stage=True)
+                        show("Installing", step=3)
                         if not env:
                             time.sleep(.42)
                         raise KeyboardInterrupt
@@ -32,9 +32,12 @@ class InstallerTest(unittest.TestCase):
                 if env:
                     self.assertEqual(output, "Fetching\nInstalling\n")
                 else:
-                    self.assertIn("\033[38;5;208m● ● ●", output)
-                    self.assertIn("\033[38;5;208m  ● ● ●", output)
+                    self.assertIn("\033[38;5;208m██⠃", output)
+                    self.assertIn("\033[38;5;208m██⠇", output)
                     self.assertTrue(output.endswith("\033[KInstalling\n"))
+                    with host["progress"]("Fetching") as show:
+                        show("Saving", step=2)
+                    self.assertTrue(err.getvalue().endswith("\033[38;5;208m██\033[0m Saving\n"))
 
     def test_package_commands(self):
         names = ["podman", "newuidmap", "newgidmap", "ip", "nsenter", "Xlib"]

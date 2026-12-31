@@ -427,6 +427,7 @@ def build_stages(contents, config, updates):
 def build_image(cmd, stages, verbose):
     recent = deque(maxlen=20)
     versions = False
+    number = 0
     with HOST["progress"]("Building image") as show:
         with sp.Popen(cmd, stdout=sp.PIPE, stderr=sp.STDOUT, text=True, errors="replace") as proc:
             try:
@@ -435,14 +436,12 @@ def build_image(cmd, stages, verbose):
                     step = re.match(r"STEP (\d+)/(\d+):", line)
                     if step:
                         versions = False
-                        stage = stages.get(int(step[1]))
-                        if stage:
-                            show(f"[{step[1]}/{step[2]}] {diagnostic(stage)}", stage=True)
-                        elif verbose:
-                            show(f"[{step[1]}/{step[2]}] Preparing image")
+                        number = int(step[1])
+                        stage = stages.get(number, "Preparing image")
+                        show(f"[{step[1]}/{step[2]}] {diagnostic(stage)}", step=number)
                         continue
                     if line == "COMMIT" or line.startswith("COMMIT "):
-                        show("Saving image", stage=True)
+                        show("Saving image", step=number + 1)
                         continue
                     if "building at STEP" in line:
                         line = "Podman: " + line.rsplit(": ", 1)[-1]
@@ -456,10 +455,10 @@ def build_image(cmd, stages, verbose):
             except BaseException:
                 proc.terminate()
                 raise
-    if rc:
-        if recent:
-            print(diagnostic("\n".join(recent)), file=sys.stderr)
-        raise RuntimeError(f"Сборка образа завершилась с ошибкой (код {rc})")
+        if rc:
+            if recent:
+                show(diagnostic("\n".join(recent)))
+            raise RuntimeError(f"Сборка образа завершилась с ошибкой (код {rc})")
     HOST["status"]("Image ready.", "32")
 
 

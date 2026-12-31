@@ -90,7 +90,7 @@ The installer reports five stages and prints **Installation complete** with the 
 
 The wizard checks the address format. The launcher checks the tunnel interface and route at startup.
 
-Orange dots show activity during the installer downloads, image builds and agent updates. Each build recipe and plugin gets its own stage. Interactive setup scripts and host package managers keep their own prompts and progress displays. Set `NO_COLOR=1` to disable animation and color. Redirected stderr and `TERM=dumb` also produce plain output.
+An orange bar shows progress during downloads, builds and agent updates. Each solid block marks a finished step. The animated dots in the next cell show that work is still in progress. Each build recipe and plugin gets its own stage. Interactive setup scripts and host package managers keep their own prompts and progress displays. Set `NO_COLOR=1` to disable animation and color. Redirected stderr and `TERM=dumb` also produce plain output.
 
 ### Prerequisites
 
