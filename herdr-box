@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -I
 """Run a Herdr session in a local rootless Podman container."""
 import argparse
+from collections import deque
 import csv
 import fcntl
 import hashlib
@@ -399,13 +400,78 @@ def clean_images(config, path, *, preview=False, automatic=False):
         raise RuntimeError(f"Не удалось удалить образов: {failed}")
 
 
-def image(config, directory, rebuild, updates=(), *, config_path=None):
+def build_stages(contents, config, updates):
+    # Use the generated instructions for labels. Podman's STEP lines can contain entire private recipes.
+    names = []
+    if contents.startswith(BASE):
+        names.extend(f"Installing {name}" for name in config["install"])
+        names.extend(f"Installing {name}" for name in config.get("install_user", {}))
+    names.extend(f"Updating {name}" for name, _ in updates)
+    recipes = iter(names)
+    stages = {}
+    steps = (s for s in contents.splitlines() if s and not s.startswith("#"))
+    for number, line in enumerate(steps, 1):
+        if line.startswith("FROM "):
+            stages[number] = "Preparing base image"
+        elif line.startswith("RUN apt-get "):
+            stages[number] = "Installing Debian packages"
+        elif line.startswith("RUN ["):
+            cmd = json.loads(line[4:])
+            if cmd[0] == "/usr/bin/python3" and "--build" in cmd:
+                stages[number] = f"Downloading {cmd[-2]}@{cmd[-1]}"
+            else:
+                stages[number] = next(recipes, "Installing software")
+    return stages
+
+
+def build_image(cmd, stages, verbose):
+    recent = deque(maxlen=20)
+    versions = False
+    with HOST["progress"]("Building image") as show:
+        with sp.Popen(cmd, stdout=sp.PIPE, stderr=sp.STDOUT, text=True, errors="replace") as proc:
+            try:
+                for raw in proc.stdout:
+                    line = raw.rstrip()
+                    step = re.match(r"STEP (\d+)/(\d+):", line)
+                    if step:
+                        versions = False
+                        stage = stages.get(int(step[1]))
+                        if stage:
+                            show(f"[{step[1]}/{step[2]}] {diagnostic(stage)}", stage=True)
+                        elif verbose:
+                            show(f"[{step[1]}/{step[2]}] Preparing image")
+                        continue
+                    if line == "COMMIT" or line.startswith("COMMIT "):
+                        show("Saving image", stage=True)
+                        continue
+                    if "building at STEP" in line:
+                        line = "Podman: " + line.rsplit(": ", 1)[-1]
+                    if line.startswith(("Before ", "After ")):
+                        versions = True
+                    if verbose or versions:
+                        show(diagnostic(line))
+                    else:
+                        recent.append(line[:2048])
+                rc = proc.wait()
+            except BaseException:
+                proc.terminate()
+                raise
+    if rc:
+        if recent:
+            print(diagnostic("\n".join(recent)), file=sys.stderr)
+        raise RuntimeError(f"Сборка образа завершилась с ошибкой (код {rc})")
+    HOST["status"]("Image ready.", "32")
+
+
+def image(config, directory, rebuild, updates=(), *, config_path=None, verbose=False):
     automatic, _ = cleanup_settings(config)
     tag = image_tag(config)
     exists = sp.run([*PODMAN, "image", "exists", tag]).returncode
     if exists not in (0, 1):
         raise RuntimeError("Podman не смог проверить локальный образ")
     if not rebuild and exists == 0 and not updates:
+        if verbose:
+            print(f"herdr-box: локальный образ {tag}", file=sys.stderr)
         return tag
     # Compact stock npm installs without invalidating existing config-derived tags.
     contents = f"FROM {tag}\n" if updates and exists == 0 else containerfile(config, compact=True)
@@ -430,7 +496,8 @@ def image(config, directory, rebuild, updates=(), *, config_path=None):
         shutil.copyfile(Path(__file__).resolve().with_name("herdr-extensions"), helper)
         helper.chmod(0o644)
     flags = ["--pull=never"] if updates and exists == 0 else []
-    sp.run([*PODMAN, "build", "--http-proxy=false", *flags, "-t", tag, str(context)], check=True)
+    build_image([*PODMAN, "build", "--http-proxy=false", *flags, "-t", tag, str(context)],
+                build_stages(contents, config, updates), verbose)
     if automatic and config_path:
         try:
             clean_images(config, config_path, automatic=True)
@@ -501,14 +568,30 @@ def running(runtime):
                 yield name, mounts["/workspace"], mounts[HOME + "/.config"], directory / "control.sock"
 
 
+def diagnostic(text):
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", errors="replace")
+    text = re.sub(r"\x1b\[[0-9;]*m|[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", text)
+    text = re.sub(r"(://)[^/\s]*@", r"\1***@", text)
+    text = re.sub(r"(?i)\b([\w-]*(?:authorization|password|token|api[_-]?key))\b[\"']?[ \t]*[:=].*",
+                  r"\1=***", text)
+    for key, value in os.environ.items():
+        if key.startswith("HERDR_MCP_") and value:
+            text = text.replace(value, "***")
+    return text
+
+
+def detail(args, message):
+    if args.verbose:
+        print(f"herdr-box: {diagnostic(message)}", file=sys.stderr, flush=True)
+
+
 def gateway_tail(path, lines=100):
     with path.open("rb") as log:
         size = log.seek(0, os.SEEK_END)
         log.seek(max(0, size - 65536))
         text = log.read(65536).decode("utf-8", errors="replace")
-    # Strip sing-box colors and terminal controls from network diagnostics.
-    text = re.sub(r"\x1b\[[0-9;]*m|[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", text)
-    return "\n".join(text.splitlines()[-lines:])
+    return "\n".join(diagnostic(text).splitlines()[-lines:])
 
 
 def manage(args, runtime):
@@ -602,7 +685,8 @@ def interactive(args, directory, name, clipboard, bridge, exec_cmd):
                 args.pending = None
             if bridge:
                 helper = Path(__file__).resolve().with_name("herdr-clipboard")
-                return runpy.run_path(str(helper))["session"](directory, name, clipboard, exec_cmd)
+                return runpy.run_path(str(helper))["session"](directory, name, clipboard, exec_cmd,
+                                                              backend=bridge, verbose=args.verbose)
             return sp.run(exec_cmd).returncode
         finally:
             finished.set()
@@ -679,15 +763,15 @@ for name, script in json.loads(sys.argv[1]).items():
 
 
 def bridge_mode(clipboard):
-    if clipboard == "off" or not sys.stdin.isatty() or not HOST["display_ready"]():
-        return False
-    helper = Path(__file__).resolve().with_name("herdr-clipboard")
-    missing = runpy.run_path(str(helper))["missing"](clipboard)
+    if clipboard == "off" or not sys.stdin.isatty():
+        return None
+    backend, missing = HOST["clipboard_tools"](clipboard)
     if missing:
-        print(f"herdr-box: буфер X11 отключён: не найдено {', '.join(missing)}. "
-              'Установите недостающие инструменты или задайте clipboard = "off".', file=sys.stderr)
-        return False
-    return True
+        names = ["python3-xlib" if name == "Xlib" else name for name in missing]
+        print(f"herdr-box: буфер отключён, не найдено {', '.join(names)}. "
+              'Запустите herdr-box doctor --fix или задайте clipboard = "off".', file=sys.stderr)
+        return None
+    return backend
 
 
 def opencode_state(name, action):
@@ -699,6 +783,7 @@ def opencode_state(name, action):
 
 def session(args, directory, tag, project, profile, herdr, policy, command, clipboard, addons, config):
     bridge = bridge_mode(clipboard)
+    detail(args, f"Podman {tag}, shell={config.get('shell', 'bash')}, UTF-8, clipboard={bridge or 'off'}")
     name = "herdr-box-" + uuid.uuid4().hex
     resolver = directory / "resolv.conf"
     resolver.write_text(f"nameserver {DNS}\n")
@@ -712,6 +797,7 @@ def session(args, directory, tag, project, profile, herdr, policy, command, clip
                 "--userns=keep-id:uid=1000,gid=1000", "--user=1000:1000", "--pid=private",
                 "--ipc=private", "--cap-drop=ALL", "--security-opt=no-new-privileges",
                 "--http-proxy=false", *unset_proxy, "--no-hosts", "--image-volume=ignore",
+                "-e", "LANG=C.UTF-8", "-e", "LC_CTYPE=C.UTF-8",
                 *(["-e", "DISPLAY=:77"] if bridge else []),
                 "--mount", mount(project, "/workspace"), "--mount", mount(profile, HOME + "/.config"),
                 "--mount", mount(herdr, HOME + "/.config/herdr"),
@@ -734,11 +820,12 @@ def session(args, directory, tag, project, profile, herdr, policy, command, clip
             raise RuntimeError("Ожидалось отдельное сетевое пространство Podman")
         for inbound in policy["inbounds"]:
             inbound["netns"] = netns
+        detail(args, f"Запуск sing-box, сеть {policy['route']['final']}, DNS через HTTPS")
         conf = directory / "gateway.json"
         conf.write_text(json.dumps(policy))
         log_path = directory / "gateway.log"
-        with log_path.open("xb") as log:
-            log_path.chmod(0o600)
+        log_path.touch(mode=0o600, exist_ok=False)
+        with log_path.open("ab") as log:
             gw = sp.Popen([*PODMAN, "unshare", "sing-box", "run", "-c", str(conf)],
                           stdin=sp.DEVNULL, stdout=log, stderr=sp.STDOUT, start_new_session=True)
         for _ in range(100):
@@ -750,27 +837,31 @@ def session(args, directory, tag, project, profile, herdr, policy, command, clip
                 break
             time.sleep(.1)
         else:
+            detail(args, f"ip route get, код {probe.returncode}: {diagnostic(probe.stderr or probe.stdout)}")
             raise RuntimeError(f"Маршрут через herdr0 не готов\n{gateway_tail(log_path, 10)}".rstrip())
+        detail(args, "Маршрут herdr0 готов. Восстановление настроек OpenCode")
         opencode_state(name, "restore")
         restored = True
         agents, secrets = addons
         extra_env = []
         if agents:
+            detail(args, "Активация расширений: " + ", ".join(agents))
             helper = Path(__file__).resolve().with_name("herdr-extensions")
             setup = sp.run([*PODMAN, "exec", "-i", "-w", "/tmp", name, "/usr/bin/python3", "-I", "-c",
                             helper.read_text()], input=json.dumps(agents).encode())
             if setup.returncode:
-                raise RuntimeError("Не удалось настроить расширения агентов")
+                raise RuntimeError(f"Не удалось настроить расширения агентов (код {setup.returncode})")
             for key in secrets:
                 extra_env.extend(["-e", key])
             if "opencode" in agents:
                 extra_env.extend(["-e", "OPENCODE_CONFIG=" + HOME + "/.config/herdr-box/opencode.json"])
         tty = ["-it"] if sys.stdin.isatty() else ["-i"]
         if config.get("setup"):
+            detail(args, "Настройка профиля")
             result = sp.run([*PODMAN, "exec", *tty, "-w", HOME, name, "/usr/bin/python3", "-I", "-c",
                              SETUP, json.dumps(config["setup"])])
             if result.returncode:
-                raise RuntimeError("Настройка не завершена. Повторите запуск herdr-box")
+                raise RuntimeError(f"Настройка не завершена (код {result.returncode}). Повторите запуск herdr-box")
         launch = '''mkdir -p -m 700 -- "$CODEX_HOME" "$XDG_DATA_HOME" "$DSH_HOME" "$PI_CODING_AGENT_DIR"
 if command -v opencode >/dev/null; then
     mkdir -p -m 700 -- "${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
@@ -781,7 +872,14 @@ if command -v pi >/dev/null && command -v herdr >/dev/null && [ ! -e "$pi_hook" 
 fi
 exec "$@"'''
         exec_cmd = [*PODMAN, "exec", *tty, *extra_env, name, "/bin/sh", "-ec", launch, "herdr-box", *command]
-        return interactive(args, directory, name, clipboard, bridge, exec_cmd)
+        detail(args, "Запуск сессии. Диагностика во время работы доступна через herdr-box logs")
+        try:
+            rc = interactive(args, directory, name, clipboard, bridge, exec_cmd)
+            detail(args, f"Сессия завершена, код {rc}")
+            return rc
+        finally:
+            if args.verbose and (tail := gateway_tail(log_path)):
+                print(tail, file=sys.stderr)
     finally:
         try:
             if gw is not None and gw.poll() is None:
@@ -801,7 +899,7 @@ exec "$@"'''
             sp.run([*PODMAN, "rm", "--force", "--ignore", name], check=True, stdout=sp.DEVNULL)
 
 
-def check_dns(binary, policy):
+def check_dns(binary, policy, verbose=False):
     # A query for example.com via the same DoH server and outbound, without opening a listener.
     upstream = policy["outbounds"][0]
     tag = upstream["tag"]
@@ -815,6 +913,9 @@ def check_dns(binary, policy):
     data = result.stdout
     if (result.returncode or len(data) < 12 or not data[2] & 0x80 or data[3] & 15
             or data[6:8] == b"\0\0"):
+        if verbose:
+            print(f"sing-box fetch: код {result.returncode}, ответ {len(data)} байт\n"
+                  + diagnostic(result.stderr or b"")[-2048:], file=sys.stderr)
         raise ValueError(f"DNS через {tag} недоступен. Проверьте настройки {tag} и доступ к 1.1.1.1:443")
 
 
@@ -823,20 +924,23 @@ def doctor(args, bindir):
     HOST["wsl_hints"]()
     HOST["check_project"](Path.cwd())
     status("[1/4] Checking host dependencies")
-    HOST["check_packages"](fix=args.fix)
+    config = load_config(args)
+    clipboard = config.get("clipboard", "manual")
+    HOST["check_packages"](fix=args.fix, clipboard="manual" if args.fix and clipboard == "off" else clipboard)
+    backend, missing = HOST["clipboard_tools"](clipboard)
+    detail(args, f"clipboard={clipboard}, {backend if backend and not missing else 'off'}")
     status("[2/4] Checking rootless Podman")
     HOST["check_runtime"]()
     status("[3/4] Checking sing-box")
     binary = HOST["ensure_gateway"](bindir, fix=args.fix)
     status("[4/4] Checking network and DNS")
-    config = load_config(args)
     policy = gateway(config, "", json.loads(sp.check_output(["ip", "-j", "address", "show"])))
     upstream = policy["outbounds"][0]
     if upstream["tag"] == "proxy":
         print(f"  Proxy {upstream['server']}:{upstream['server_port']}", file=sys.stderr)
     else:
         print(f"  Tunnel {upstream['bind_interface']}", file=sys.stderr)
-    check_dns(binary, policy)
+    check_dns(binary, policy, args.verbose)
     status("Host checks passed. DNS over HTTPS is reachable.", "32")
 
 
@@ -851,6 +955,7 @@ def main():
     parser.add_argument("action", choices=["run", "build", "list", "logs", "stop", "restart", "doctor", "update", "cache", "clean"],
                         default="run", nargs="?")
     parser.add_argument("agent", nargs="?", choices=list(AGENTS))
+    parser.add_argument("-v", "--verbose", action="store_true", help="подробная диагностика в stderr")
     parser.add_argument("--dry-run", action="store_true", help="показать кандидатов для clean")
     parser.add_argument("--fix", action="store_true", help="предложить установку зависимостей в doctor")
     parser.add_argument("--all", action="store_true", help="все проекты для stop/restart или все агенты для update")
@@ -871,6 +976,7 @@ def main():
         parser.error("--all доступен для stop и restart")
     if os.getuid() == 0:
         raise ValueError("Запускайте от обычного пользователя")
+    detail(args, f"{args.action}, конфиг {args.config}")
     HOST["check_platform"]()
     if args.action == "doctor":
         return doctor(args, bindir)
@@ -885,7 +991,7 @@ def main():
         updates = update_steps(config, args.agent)
         if updates:
             with tempfile.TemporaryDirectory(dir=os.environ["XDG_RUNTIME_DIR"]) as tmp:
-                image(config, Path(tmp), False, updates, config_path=args.config)
+                image(config, Path(tmp), False, updates, config_path=args.config, verbose=args.verbose)
             print("Образ обновлён. Для работающих проектов выполните herdr-box restart.")
         return 0
     if args.action in ("list", "logs", "stop", "restart"):
@@ -955,7 +1061,7 @@ def settings(args, *, interactive_start=False):
             raise
         print(f"herdr-box: {error}", file=sys.stderr)
         policy = gateway(dict(config, network="proxy"), "", interfaces)
-        check_dns("sing-box", policy)
+        check_dns("sing-box", policy, getattr(args, "verbose", False))
         proxy = policy["outbounds"][0]
         if not HOST["confirm"](f"Прокси {proxy['server']}:{proxy['server_port']} доступен. Использовать для этой сессии?"):
             raise
@@ -970,7 +1076,7 @@ def launch(args):
     with tempfile.TemporaryDirectory(prefix="herdr-box-", dir=runtime) as tmp:
         directory = Path(tmp)
         if args.action == "build":
-            print(image(config, directory, True, config_path=args.config))
+            print(image(config, directory, True, config_path=args.config, verbose=args.verbose))
             return 0
         if not os.access("/dev/net/tun", os.R_OK | os.W_OK):
             raise RuntimeError("Нет доступа к /dev/net/tun")
@@ -982,7 +1088,7 @@ def launch(args):
             except BlockingIOError:
                 raise RuntimeError(f"Herdr уже запущен для {project} с этим профилем") from None
             herdr = init_herdr(state, profile)
-            tag = image(config, directory, False, config_path=args.config)
+            tag = image(config, directory, False, config_path=args.config, verbose=args.verbose)
             return session(args, directory, tag, project, profile, herdr, policy, command, clipboard, addons,
                            config)
 
@@ -994,5 +1100,12 @@ if __name__ == "__main__":
         signal.signal(sig, interrupted)
     try:
         sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
     except (OSError, ValueError, KeyError, RuntimeError, tarfile.TarError, sp.SubprocessError) as error:
-        sys.exit(f"herdr-box: {error}")
+        if isinstance(error, (sp.CalledProcessError, sp.TimeoutExpired)):
+            if error.stderr and ("-v" in sys.argv or "--verbose" in sys.argv):
+                print(diagnostic(error.stderr)[-2048:], file=sys.stderr)
+            reason = f"таймаут {error.timeout} с" if isinstance(error, sp.TimeoutExpired) else f"код {error.returncode}"
+            sys.exit(f"herdr-box: {error.cmd[0]}, {reason}")
+        sys.exit(f"herdr-box: {diagnostic(str(error))}")

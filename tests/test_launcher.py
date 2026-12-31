@@ -9,7 +9,7 @@ import tempfile
 import tomllib
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 box = runpy.run_path(str(ROOT / "herdr-box"))
@@ -18,25 +18,40 @@ DEFAULT = tomllib.loads((ROOT / "config.example.toml").read_text())
 
 class LauncherTest(unittest.TestCase):
     def test_clipboard_bridge_disables_when_tools_missing(self):
-        clip = runpy.run_path(str(ROOT / "herdr-clipboard"))
-        with patch.dict(os.environ, {"VTE_VERSION": ""}), \
-                patch("shutil.which", side_effect=lambda name: None if name == "xclip" else "/usr/bin/" + name):
-            self.assertEqual(clip["missing"]("manual"), ["xclip"])
-        with patch("shutil.which", return_value="/usr/bin/mock"), \
-                patch("importlib.util.find_spec", return_value=None):
-            self.assertEqual(clip["missing"]("shared"), ["python3-xlib"])
-        err = io.StringIO()
-        with patch.object(sys.stdin, "isatty", return_value=True), \
-                patch.dict(os.environ, {"DISPLAY": ":0", "VTE_VERSION": ""}), \
-                patch("shutil.which", side_effect=lambda name: None if name == "xclip" else "/usr/bin/" + name), \
-                patch("sys.stderr", err):
+        tools = {"tmux"}
+        with (patch.dict(os.environ, {"DISPLAY": ":0"}, clear=True),
+              patch.object(sys.stdin, "isatty", return_value=True),
+              patch("shutil.which", side_effect=lambda name: name in tools),
+              patch("sys.stderr", new_callable=io.StringIO) as err):
             self.assertFalse(box["bridge_mode"]("manual"))
             self.assertIn("xclip", err.getvalue())
-        with patch.object(sys.stdin, "isatty", return_value=True), \
-                patch.dict(os.environ, {"DISPLAY": ":0", "VTE_VERSION": ""}), \
-                patch("shutil.which", return_value="/usr/bin/mock"), \
-                patch("importlib.util.find_spec", return_value=object()):
-            self.assertTrue(box["bridge_mode"]("manual"))
+            tools.add("xsel")
+            self.assertEqual(box["bridge_mode"]("manual"), "xsel")
+            tools.add("xclip")
+            self.assertEqual(box["bridge_mode"]("manual"), "xclip")
+            with patch("importlib.util.find_spec", return_value=None):
+                self.assertFalse(box["bridge_mode"]("shared"))
+            self.assertFalse(box["bridge_mode"]("off"))
+
+    def test_wayland_without_x11_and_with_xwayland(self):
+        tools = {"tmux", "wl-paste", "wl-copy"}
+        env = dict(WAYLAND_DISPLAY="wayland-0", XDG_RUNTIME_DIR="/run/user/1000", VTE_VERSION="7600")
+        with (patch.dict(os.environ, env, clear=True), patch.object(Path, "is_socket", return_value=True),
+              patch.object(sys.stdin, "isatty", return_value=True) as tty,
+              patch("shutil.which", side_effect=lambda name: name in tools),
+              patch("importlib.util.find_spec", return_value=None)):
+            self.assertEqual(box["bridge_mode"]("shared"), "wl-clipboard")
+            self.assertFalse(box["HOST"]["missing_tools"]()[1])
+            os.environ["DISPLAY"] = ":0"
+            tools.add("xclip")
+            self.assertEqual(box["bridge_mode"]("manual"), "wl-clipboard")
+            tools.remove("wl-copy")
+            del os.environ["VTE_VERSION"]
+            self.assertEqual(box["bridge_mode"]("manual"), "xclip")
+            tools.remove("xclip")
+            self.assertEqual(box["HOST"]["missing_tools"]()[1], ["wl-clipboard"])
+            tty.return_value = False
+            self.assertFalse(box["bridge_mode"]("manual"))
 
     def test_manual_clipboard_in_vte_without_xlib(self):
         with patch.dict(os.environ, {"DISPLAY": ":0", "VTE_VERSION": "7200"}, clear=True), \
@@ -48,6 +63,31 @@ class LauncherTest(unittest.TestCase):
             self.assertIn("python3-xlib", err.getvalue())
             os.environ["TMUX"] = "test"
             self.assertTrue(box["bridge_mode"]("manual"))
+
+    def test_wayland_watch_fallback(self):
+        clip = runpy.run_path(str(ROOT / "herdr-clipboard"))
+        for fallback, expected in ((None, "manual, wl-clipboard"), ("xclip", "shared, xclip")):
+            host = {"clipboard_tools": Mock(return_value=(fallback, []))}
+            with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True),
+                  patch.dict(clip["session"].__globals__, watch_wayland=Mock(return_value=None)),
+                  patch("runpy.run_path", return_value=host), patch.object(sp, "Popen") as start,
+                  patch.object(sp, "run", return_value=sp.CompletedProcess([], 0)) as run,
+                  patch("sys.stderr", new_callable=io.StringIO) as err):
+                clip["session"](Path(tmp), "test", "shared", ["true"], backend="wl-clipboard", verbose=True)
+                self.assertIn(expected, err.getvalue())
+                self.assertEqual(start.call_count, int(bool(fallback)))
+                self.assertIn("-u", run.call_args_list[-2].args[0])
+
+    def test_wayland_text_and_size_limit(self):
+        clip = runpy.run_path(str(ROOT / "herdr-clipboard"))
+        read = Mock(side_effect=[b"text/plain;charset=UTF-8\n", "Привет\n".encode()])
+        with (patch.dict(os.environ, HERDR_CLIP_BACKEND="wl-clipboard"),
+              patch.dict(clip["read_clip"].__globals__, read_target=read)):
+            self.assertEqual(clip["read_clip"]([]), ("UTF8_STRING", "Привет\n".encode()))
+            self.assertEqual(read.call_args.args[0], ["wl-paste", "--no-newline", "--type",
+                                                     "text/plain;charset=UTF-8"])
+        with self.assertRaisesRegex(ValueError, "Размер"):
+            clip["read_target"](["printf", "1234"], 3)
 
     def test_setup_retries_and_caches_success_per_profile(self):
         recipes = {"prompt": 'read -r answer; test "$answer" = yes'}
@@ -94,6 +134,29 @@ class LauncherTest(unittest.TestCase):
             self.assertEqual(box["gateway_tail"](log, 2), "WARN\nlast")
             self.assertEqual(len(box["gateway_tail"](log).splitlines()), 100)
 
+    def test_build_output_and_secrets(self):
+        script = """echo 'STEP 3/7: RUN private-recipe'
+echo 'Authorization: Bearer hidden'
+echo 'GITHUB_TOKEN=hidden'
+echo 'detail fake-mcp-secret'
+echo 'STEP 4/7: RUN private-recipe'
+echo 'After codex'
+echo 'codex 1.0'
+"""
+        for verbose in (False, True):
+            with (patch("sys.stderr", new_callable=io.StringIO) as err,
+                  patch("sys.stdout", new_callable=io.StringIO) as out,
+                  patch.dict(os.environ, HERDR_MCP_KEY="fake-mcp-secret")):
+                box["build_image"](["sh", "-c", script], {3: "Updating codex"}, verbose)
+                self.assertEqual(out.getvalue(), "")
+                self.assertIn("[3/7] Updating codex", err.getvalue())
+                self.assertIn("codex 1.0", err.getvalue())
+                self.assertEqual("detail ***" in err.getvalue(), verbose)
+                self.assertNotRegex(err.getvalue(), "private-recipe|hidden|fake-mcp-secret|\x1b")
+                with self.assertRaisesRegex(RuntimeError, "код 9"):
+                    box["build_image"](["sh", "-c", "echo 'fetch failed' >&2; exit 9"], {}, verbose)
+                self.assertIn("fetch failed", err.getvalue())
+
     def test_bad_rules(self):
         for value in ("*.example.com:443", "bad:0", "[fd00::1]:65536", "127.0.0.1", "a,b:2", ""):
             with self.subTest(value=value), self.assertRaises(ValueError):
@@ -132,9 +195,9 @@ class LauncherTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.toml"
             path.write_text('network = "tunnel"\nproxy = "http://name:secret@localhost:3128"\n')
-            argv = ["herdr-box", "doctor", "--network", "proxy", "--config", str(path)]
+            argv = ["herdr-box", "doctor", "-v", "--network", "proxy", "--config", str(path)]
             with (patch.object(sys, "argv", argv), patch("sys.stderr", new_callable=io.StringIO) as err,
-                  patch.dict(box["HOST"], check_packages=lambda fix: self.assertFalse(fix),
+                  patch.dict(box["HOST"], check_packages=lambda fix, clipboard: self.assertFalse(fix),
                              check_runtime=lambda: None, ensure_gateway=lambda bindir, fix: "sing-box"),
                   patch.object(sp, "check_output", return_value=b"[]"), patch.object(sp, "run") as run):
                 run.return_value = sp.CompletedProcess([], 0, bytes.fromhex("000081800001000100000000"))
@@ -146,9 +209,11 @@ class LauncherTest(unittest.TestCase):
                 self.assertEqual([o["tag"] for o in probe["outbounds"]], ["proxy"])
                 self.assertNotIn("inbounds", probe)
                 for bad in (b"", bytes.fromhex("000081820001000000000000")):
-                    run.return_value = sp.CompletedProcess([], 0, bad)
+                    run.return_value = sp.CompletedProcess([], 0, bad, b"failed socks5://name:secret@localhost")
                     with self.assertRaisesRegex(ValueError, "DNS"):
                         box["main"]()
+                    self.assertIn("failed socks5://***@localhost", err.getvalue())
+                    self.assertNotIn("secret", err.getvalue())
                 run.side_effect = sp.TimeoutExpired("sing-box", 12)
                 with self.assertRaisesRegex(ValueError, "таймаут"):
                     box["main"]()
@@ -180,7 +245,8 @@ class LauncherTest(unittest.TestCase):
         self.assertIn("@opencode/cli@2", steps[1][1])
         with self.assertRaises(ValueError):
             box["update_steps"]({"install": {"codex": "echo custom"}}, "codex")
-        with tempfile.TemporaryDirectory() as tmp, patch.object(sp, "run") as run:
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(sp, "run") as run,
+              patch.dict(box["image"].__globals__, build_image=Mock()) as module):
             run.return_value.returncode = 0
             tag = box["image"](DEFAULT, Path(tmp), False, steps[:1])
             text = (Path(tmp) / "build/Containerfile").read_text()
@@ -189,7 +255,9 @@ class LauncherTest(unittest.TestCase):
             self.assertIn("npm install -g @openai/codex", text)
             self.assertNotIn("opencode", text)
             self.assertEqual(text.count("codex --version"), 2)
-            self.assertIn("--pull=never", run.call_args.args[0])
+            cmd, stages, _ = module["build_image"].call_args.args
+            self.assertIn("--pull=never", cmd)
+            self.assertIn("Updating codex", stages.values())
 
     def test_tunnel_fallback_requires_confirmed_working_proxy(self):
         args = SimpleNamespace(action="run", network=None, config=ROOT / "config.example.toml")
@@ -244,7 +312,8 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(legacy["route"]["final"], "proxy")
 
     def test_build_context(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(sp, "run") as run:
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(sp, "run") as run,
+              patch.dict(box["image"].__globals__, build_image=Mock())):
             run.return_value.returncode = 1
             context = Path(tmp)
             tag = box["image"](DEFAULT, context, False)

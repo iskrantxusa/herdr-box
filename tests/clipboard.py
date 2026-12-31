@@ -1,4 +1,4 @@
-"""X11/Podman integration. Uses a fresh host Xvfb with synthetic clipboard data."""
+"""Podman integration with a private Xvfb or headless Sway and synthetic data."""
 import argparse
 import contextlib
 import fcntl
@@ -7,11 +7,13 @@ import os
 from pathlib import Path
 import pty
 import runpy
-import select
+import shutil
+import signal
 import struct
 import subprocess as sp
 import tempfile
 import termios
+import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -57,7 +59,16 @@ def start(mode):
             os.environ["VTE_VERSION"] = "7600"
             os.environ.pop("TMUX", None)
             fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
-            os.execv(ROOT / "herdr-box", ["herdr-box", "--config", str(base / "config.toml")])
+            os.execv(ROOT / "herdr-box", ["herdr-box", "-v", "--config", str(base / "config.toml")])
+        output = bytearray()
+        def drain():
+            try:
+                while data := os.read(fd, 65536):
+                    output.extend(data)
+                    del output[:-4096]
+            except OSError:
+                pass
+        threading.Thread(target=drain, daemon=True).start()
         try:
             eventually((work / "input").exists)
             names = sp.check_output(["podman", "ps", "--filter", "name=herdr-box-",
@@ -67,13 +78,10 @@ def start(mode):
                 m["Destination"] == "/workspace" and m["Source"] == str(work) for m in c["Mounts"])]
             yield fd, (work / "input"), [*clip["PODMAN"], "-i", name]
         except Exception:
-            if select.select([fd], [], [], 0)[0]:
-                try:
-                    print(repr(os.read(fd, 8192)[-350:]))
-                except OSError:
-                    pass
+            print(repr(output))
             raise
         finally:
+            os.kill(pid, signal.SIGHUP)
             os.close(fd)
             os.waitpid(pid, 0)
 
@@ -124,11 +132,15 @@ def test_vte(fd, guest):
         d.close()
 
 
-def test_modes():
+def test_modes(wayland=False):
     write, read = clip["write_clip"], clip["read_clip"]
     write([], TEXT)
     with start("manual") as (fd, typed, guest):
         assert read(guest) is None
+        assert sp.check_output([*guest, "locale", "charmap"]).strip() == b"UTF-8"
+        assert sp.run([*guest, "printenv", "WAYLAND_DISPLAY"]).returncode == 1
+        os.write(fd, "Привет, Ёж".encode())
+        eventually(lambda: "Привет, Ёж".encode() in typed.read_bytes())
         for key, value in [(b"\x1bv", TEXT), (b"\x1b[118;9u", PNG)]:
             write([], value)
             os.write(fd, key)
@@ -141,7 +153,8 @@ def test_modes():
             os.write(fd, key)
             eventually(lambda: read([]) == value)
         write([], TEXT)
-        test_vte(fd, guest)
+        if not wayland:
+            test_vte(fd, guest)
     with start("off") as (fd, typed, guest):
         assert sp.run([*guest, "printenv", "DISPLAY"]).returncode == 1
         os.write(fd, b"\x1bv")
@@ -156,10 +169,34 @@ def test_modes():
         assert not typed.read_bytes()
 
 
+def test_wayland():
+    with tempfile.TemporaryDirectory() as tmp:
+        config = Path(tmp) / "sway.conf"
+        config.write_text("xwayland disable\n")
+        env = dict(HOME=tmp, XDG_RUNTIME_DIR=tmp, WLR_BACKENDS="headless", WLR_RENDERER="pixman",
+                   PATH=os.environ["PATH"], LD_LIBRARY_PATH=os.environ.get("LD_LIBRARY_PATH", ""))
+        with sp.Popen(["sway", "--config", str(config)], env=env) as sway:
+            try:
+                eventually(lambda: any(p.is_socket() for p in Path(tmp).glob("wayland-*")))
+                sock, = [p for p in Path(tmp).glob("wayland-*") if p.is_socket()]
+                os.environ["WAYLAND_DISPLAY"] = str(sock)
+                os.environ["HERDR_CLIP_BACKEND"] = "wl-clipboard"
+                test_modes(wayland=True)
+            finally:
+                sway.terminate()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--xvfb", default="Xvfb")
+    parser.add_argument("--wayland", action="store_true")
     args = parser.parse_args()
+    for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XDG_SESSION_TYPE", "HERDR_CLIP_BACKEND"):
+        os.environ.pop(key, None)
+    if args.wayland:
+        test_wayland()
+        print("OK: Wayland manual, off and shared modes")
+        raise SystemExit(0)
     with sp.Popen([args.xvfb, "-displayfd", "1", "-nolisten", "tcp", "-noreset"], stdout=sp.PIPE) as display:
         try:
             number = display.stdout.readline().strip()
@@ -167,6 +204,16 @@ if __name__ == "__main__":
             os.environ["DISPLAY"] = ":" + number.decode()
             os.environ.pop("XAUTHORITY", None)
             test_modes()
+            if shutil.which("xsel"):
+                os.environ["HERDR_CLIP_BACKEND"] = "xsel"
+                clip["write_clip"]([], TEXT)
+                eventually(lambda: clip["read_clip"]([]) == TEXT)
+                try:
+                    clip["write_clip"]([], PNG)
+                except ValueError:
+                    assert clip["read_clip"]([]) == TEXT
+                else:
+                    raise AssertionError("xsel must reject PNG")
         finally:
             display.terminate()
     print("OK: manual Alt/Super, VTE focus, text/PNG, off and shared modes")

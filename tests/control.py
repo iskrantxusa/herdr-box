@@ -21,10 +21,10 @@ sys.exit(box["main"]())
 """
 
 
-def drain(fd):
+def drain(fd, output):
     try:
-        while os.read(fd, 65536):
-            pass
+        while chunk := os.read(fd, 65536):
+            output.extend(chunk)
     except OSError:
         pass
 
@@ -40,7 +40,7 @@ def main():
         original = original.replace('clipboard = "manual"', 'clipboard = "off"')
         config.write_text(original)
         cmd = ["/usr/bin/python3", "-I", "-c", WRAPPER, str(ROOT / "herdr-box"),
-               str(runtime), "--config", str(config)]
+               str(runtime), "-v", "--config", str(config)]
         env = dict(os.environ, XDG_STATE_HOME=str(base / "state"), TERM="xterm-256color")
         # Label both gateway streams without generating network traffic.
         env["REAL_GATEWAY"] = shutil.which("sing-box")
@@ -79,8 +79,9 @@ exec "$REAL_GATEWAY" "$@"
                     termios.tcsetwinsize(0, (30, 100))
                     os.execve(cmd[0], cmd, dict(env, TEST_PROJECT=project.name))
                 children.append((pid, fd))
-            for _, fd in children:
-                threading.Thread(target=drain, args=(fd,), daemon=True).start()
+            terminals = [bytearray() for _ in children]
+            for (_, fd), output in zip(children, terminals):
+                threading.Thread(target=drain, args=(fd, output), daemon=True).start()
             ready()
             before = set(manage("list"))
             assert len(before) == 2
@@ -95,10 +96,11 @@ echo '{"favorite":[{"providerID":"demo","modelID":"test"}]}' > model.json
 touch disposable""")
             logs = list(runtime.glob("*/gateway.log"))
             assert len(logs) == 2 and all(log.stat().st_mode & 0o777 == 0o600 for log in logs)
-            for project in projects:
+            for project, terminal in zip(projects, terminals):
                 output = sp.check_output([*cmd, "logs"], cwd=project, env=env, text=True, timeout=10)
                 assert f"out-{project.name}\nerr-{project.name}" in output, output
                 assert all(f"out-{p.name}" not in output for p in projects if p != project)
+                assert b"herdr-box logs" in terminal and f"err-{project.name}".encode() not in terminal
             config.write_text(original + "\n[broken")
             manage("restart", "--all", success=False)
             assert set(manage("list")) == before
@@ -106,6 +108,7 @@ touch disposable""")
                 ["sh", "-ec", "touch reloaded; exec herdr"])))
             manage("restart")
             ready()
+            assert b"err-one" in terminals[0] and b"err-two" not in terminals[1]
             assert (projects[0] / "reloaded").exists() and not (projects[1] / "reloaded").exists()
             after = set(manage("list"))
             assert len(before & after) == 1

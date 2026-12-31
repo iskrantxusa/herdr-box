@@ -1,9 +1,11 @@
+import io
 import os
 from pathlib import Path
 import runpy
 import subprocess
 import tarfile
 import tempfile
+import time
 import tomllib
 import unittest
 from unittest.mock import Mock, patch
@@ -16,6 +18,24 @@ checks = host["check_packages"].__globals__
 
 
 class InstallerTest(unittest.TestCase):
+    def test_progress_interrupt_and_plain_output(self):
+        for env in ({}, {"NO_COLOR": ""}, {"TERM": "dumb"}):
+            with (patch.dict(os.environ, env, clear=True), patch("sys.stderr", new_callable=io.StringIO) as err,
+                  patch.object(err, "isatty", return_value=True)):
+                with self.assertRaises(KeyboardInterrupt):
+                    with host["progress"]("Fetching") as show:
+                        show("Installing", stage=True)
+                        if not env:
+                            time.sleep(.42)
+                        raise KeyboardInterrupt
+                output = err.getvalue()
+                if env:
+                    self.assertEqual(output, "Fetching\nInstalling\n")
+                else:
+                    self.assertIn("\033[38;5;208m● ● ●", output)
+                    self.assertIn("\033[38;5;208m  ● ● ●", output)
+                    self.assertTrue(output.endswith("\033[KInstalling\n"))
+
     def test_package_commands(self):
         names = ["podman", "newuidmap", "newgidmap", "ip", "nsenter", "Xlib"]
         for distro in ("debian", "ubuntu", "linuxmint"):
@@ -196,13 +216,28 @@ class InstallerTest(unittest.TestCase):
             expected = tomllib.loads((ROOT / "config.example.toml").read_text())
             if host["missing_tools"]()[1]:
                 expected["clipboard"] = "off"
-            self.assertEqual(tomllib.loads((home / ".config/herdr-box/config.toml").read_text()), expected)
+            config = home / ".config/herdr-box/config.toml"
+            self.assertEqual(tomllib.loads(config.read_text()), expected)
+
+            # Repair must work even when neither the launcher nor the user's TOML can be parsed.
+            launcher = home / ".local/bin/herdr-box"
+            launcher.write_text("broken launcher")
+            (home / ".local/bin/herdr-host").unlink()
+            config.write_text("[broken\n")
+            subprocess.run(["sh"], input=(ROOT / "install.sh").read_bytes(), cwd=tmp, env=env,
+                           capture_output=True, check=True, timeout=30)
+            self.assertEqual(launcher.read_bytes(), (ROOT / "herdr-box").read_bytes())
+            self.assertEqual(config.read_text(), "[broken\n")
+            subprocess.run([launcher, "--help"], cwd=tmp, env=env, capture_output=True, check=True)
+            result = subprocess.run([launcher, "doctor"], cwd=tmp, env=env, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"line 1", result.stderr)
 
     def test_corrupt_download_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             stage = Path(tmp)
             (stage / "release.tar.gz").write_bytes(b"bad download")
-            with patch("platform.machine", return_value="x86_64"), patch("subprocess.run"):
+            with patch("platform.machine", return_value="x86_64"), patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)):
                 with self.assertRaisesRegex(ValueError, "SHA-256"):
                     host["download_gateway"](stage)
             self.assertFalse((stage / "sing-box").exists())
@@ -250,7 +285,7 @@ class InstallerTest(unittest.TestCase):
                 host["check_platform"]()
 
     def test_wsl_display_and_project(self):
-        with (patch.dict(checks, is_wsl=lambda: True), patch.dict(os.environ, DISPLAY=":0"),
+        with (patch.dict(checks, is_wsl=lambda: True), patch.dict(os.environ, {"DISPLAY": ":0"}, clear=True),
               patch.object(Path, "is_socket", return_value=False) as socket, patch("sys.stderr") as err):
             self.assertFalse(host["display_ready"]())
             socket.return_value = True

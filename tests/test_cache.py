@@ -74,12 +74,13 @@ class CacheTest(unittest.TestCase):
     def test_cleanup_follows_success_only(self):
         clean = Mock()
         config = {"install": {}}
-        with patch.dict(module, clean_images=clean), patch.object(sp, "run") as run:
-            run.side_effect = [sp.CompletedProcess([], 1), sp.CalledProcessError(1, "build")]
-            with tempfile.TemporaryDirectory() as tmp, self.assertRaises(sp.CalledProcessError):
+        build = Mock(side_effect=RuntimeError("build failed"))
+        with patch.dict(module, clean_images=clean, build_image=build), patch.object(sp, "run") as run:
+            run.return_value.returncode = 1
+            with tempfile.TemporaryDirectory() as tmp, self.assertRaises(RuntimeError):
                 box["image"](config, Path(tmp), True, config_path=Path("cfg"))
             clean.assert_not_called()
-            run.side_effect = None
+            build.side_effect = None
             run.return_value.returncode = 0
             for enabled in (False, True):
                 with tempfile.TemporaryDirectory() as tmp:

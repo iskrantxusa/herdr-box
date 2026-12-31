@@ -2,6 +2,15 @@
 # Download only the files needed by the per-user installer.
 set -eu
 
+stop_progress() {
+    if [ -n "${spinner:-}" ]; then
+        kill "$spinner" 2>/dev/null || :
+        wait "$spinner" 2>/dev/null || :
+        spinner=
+        printf '\r\033[K' >&2
+    fi
+}
+
 install_herdr_box() {
     if [ "$(id -u)" = 0 ] || [ "$(uname -s)" != Linux ]; then
         echo 'Run as a regular Linux user, without sudo.' >&2
@@ -26,12 +35,27 @@ install_herdr_box() {
     done
     /usr/bin/python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else "Python 3.11+ required")'
     tmp=$(mktemp -d)
-    trap 'rm -rf -- "$tmp"' EXIT
+    spinner=
+    trap 'stop_progress; rm -rf -- "$tmp"' EXIT
     trap 'exit 1' HUP INT TERM
-    echo "Downloading herdr-box from GitHub..." >&2
-    progress=--silent
-    if [ -t 2 ]; then progress=--progress-bar; fi
-    curl -fSL "$progress" --retry 3 'https://codeload.github.com/iskrantxusa/herdr-box/tar.gz/refs/heads/main' -o "$tmp/source.tar.gz"
+    if [ -t 2 ] && [ -z "${NO_COLOR+x}" ] && [ "${TERM:-}" != dumb ]; then
+        while :; do
+            for gap in '' '  ' '    '; do
+                printf '\r\033[KDownloading herdr-box %s\033[38;5;208m● ● ●\033[0m' "$gap" >&2
+                sleep 0.18
+            done
+        done &
+        spinner=$!
+    else
+        echo "Downloading herdr-box from GitHub..." >&2
+    fi
+    if ! curl -fsSL --retry 3 'https://codeload.github.com/iskrantxusa/herdr-box/tar.gz/refs/heads/main' -o "$tmp/source.tar.gz" 2>"$tmp/curl.log"; then
+        stop_progress
+        cat "$tmp/curl.log" >&2
+        exit 1
+    fi
+    stop_progress
+    echo "Downloaded herdr-box." >&2
     tar -xzf "$tmp/source.tar.gz" -C "$tmp" --strip-components=1 \
         herdr-box-main/install.py herdr-box-main/herdr-box herdr-box-main/herdr-host herdr-box-main/herdr-opencode \
         herdr-box-main/herdr-clipboard herdr-box-main/herdr-extensions herdr-box-main/config.example.toml

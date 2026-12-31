@@ -33,6 +33,9 @@ class ExtensionTest(unittest.TestCase):
             self.assertEqual(options["plugins"], ENABLED["plugins"])
             self.assertEqual(options["mcp"], {})
         recipe = box["containerfile"](ENABLED)
+        stages = box["build_stages"](recipe, ENABLED, ())
+        for plugin in ENABLED["plugins"].values():
+            self.assertIn(f"Downloading {plugin['source']}@{plugin['version']}", stages.values())
         self.assertEqual(recipe.count('"--build"'), 2)
         self.assertIn("/usr/local/bin/openspec", recipe)
         self.assertNotIn("/usr/local/bin/openspec", box["containerfile"](dict(ENABLED, agents={})))

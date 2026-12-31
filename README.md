@@ -66,6 +66,18 @@ The installer reuses a compatible sing-box 1.14.x with gVisor or downloads sing-
 
 To update, rerun the one-line command or run `git pull --ff-only && ./install.py` from your clone. Both methods preserve your existing configuration.
 
+### Repair a broken launcher
+
+If local edits broke the launcher or one of its helpers, run this from any directory on the host as your regular user. It replaces the installed scripts with the published `main` versions. Save any edits you want to keep first. Press Enter at the final menu.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/iskrantxusa/herdr-box/main/install.sh | sh
+~/.local/bin/herdr-box --help
+~/.local/bin/herdr-box doctor
+```
+
+Reinstallation preserves your config, profile and images. If `--help` works but `doctor` reports a TOML error, fix the indicated line in `${XDG_CONFIG_HOME:-$HOME/.config}/herdr-box/config.toml`. You can also choose **2** at the final menu to open the editor. Save your work and exit any old sessions before starting the new launcher.
+
 ### Finish setup
 
 The installer reports five stages and prints **Installation complete** with the config path. In a terminal, choose what to do next. This menu also appears on updates.
@@ -76,11 +88,13 @@ The installer reports five stages and prints **Installation complete** with the 
 | `2` | Open the host config in `$VISUAL`, `$EDITOR` or an available terminal editor. Use this for proxy credentials and custom recipes. The installer checks TOML syntax when the editor exits. |
 | Enter | Finish without further changes. This is the default after 60 seconds or without a terminal. |
 
-The wizard checks the address format. The launcher checks the tunnel interface and route at startup. Set `NO_COLOR=1` to disable colored installer headings.
+The wizard checks the address format. The launcher checks the tunnel interface and route at startup.
+
+Orange dots show activity during the installer downloads, image builds and agent updates. Each build recipe and plugin gets its own stage. Interactive setup scripts and host package managers keep their own prompts and progress displays. Set `NO_COLOR=1` to disable animation and color. Redirected stderr and `TERM=dumb` also produce plain output.
 
 ### Prerequisites
 
-The installer checks for Podman, `newuidmap`, `newgidmap`, `ip`, `nsenter`, curl and tar. It also checks for tmux, xclip and Python Xlib for the optional X11 clipboard.
+The installer checks for Podman, `newuidmap`, `newgidmap`, `ip`, `nsenter`, curl and tar. It detects optional [clipboard tools](#clipboard) for Wayland or X11.
 
 | Host | Package command offered for missing tools |
 | --- | --- |
@@ -100,7 +114,10 @@ Before the first session, start a proxy (default SOCKS5 at `127.0.0.1:3128`) or 
 <summary>Debian 12 / Ubuntu 24.04 package example</summary>
 
 ```sh
-sudo apt install podman uidmap python3 curl tar iproute2 util-linux tmux xclip python3-xlib
+sudo apt install podman uidmap python3 curl tar iproute2 util-linux
+# Optional clipboard support. Pick the line for your desktop.
+sudo apt install tmux wl-clipboard        # Wayland
+sudo apt install tmux xclip python3-xlib  # X11
 podman unshare id
 ```
 
@@ -132,7 +149,7 @@ Edit the existing network settings in `~/.config/herdr-box/config.toml`, then ru
 
 `windows.wsl.invalid` is a launcher shortcut. The launcher checks `wslinfo --networking-mode` at each start. In [mirrored mode](https://learn.microsoft.com/en-us/windows/wsl/networking#mirrored-mode-networking) it uses `127.0.0.1`. In [NAT mode](https://learn.microsoft.com/en-us/windows/wsl/networking#default-networking-mode-nat) it uses the private IPv4 gateway on `eth0`. A Windows proxy listening only on loopback is unreachable over NAT. Bind it to the WSL-facing address and limit firewall access to WSL. If discovery fails, set the reachable proxy address explicitly. The launcher never falls back to a direct connection.
 
-Keep the project, profile and container storage on the [Linux filesystem](https://learn.microsoft.com/en-us/windows/wsl/filesystems#file-storage-and-performance-across-file-systems), for example under `~/projects`. The clipboard bridge uses [WSLg](https://learn.microsoft.com/en-us/windows/wsl/tutorials/gui-apps) or another X server. Without a display the terminal still works.
+Keep the project, profile and container storage on the [Linux filesystem](https://learn.microsoft.com/en-us/windows/wsl/filesystems#file-storage-and-performance-across-file-systems), for example under `~/projects`. The clipboard bridge detects Wayland or X11 under [WSLg](https://learn.microsoft.com/en-us/windows/wsl/tutorials/gui-apps). Without a display the terminal still works.
 
 If `XDG_RUNTIME_DIR` is unset, herdr-box uses a private `/run/user/<uid>` or creates `/tmp/herdr-box-<uid>` with mode `0700`. If Podman fails and systemd is inactive, follow Microsoft's [systemd guide](https://learn.microsoft.com/en-us/windows/wsl/systemd). The installer leaves Windows settings and `/etc/wsl.conf` untouched.
 
@@ -169,12 +186,13 @@ Use a second host terminal for session management. Save agent work before stoppi
 | Command | Effect |
 | --- | --- |
 | `herdr-box` or `herdr-box run` | Start in the current directory |
+| `herdr-box -v` or `herdr-box --verbose` | Print startup details and show recent session diagnostics after exit |
 | `herdr-box doctor` | Check the host and test DNS through the configured network |
 | `herdr-box doctor --fix` | Offer to install missing dependencies and repeat the checks |
 | `herdr-box --network tunnel` or `herdr-box --network proxy` | Select the network for this launch and its restarts |
 | `herdr-box --config ~/.config/herdr-box/work.toml` | Start with another configuration |
 | `herdr-box list` | Show projects, profiles, containers and control status |
-| `herdr-box logs` | Show the last 100 gateway log lines for the current project and profile |
+| `herdr-box logs` | Show the last 100 gateway and clipboard log lines for the current project and profile |
 | `herdr-box restart` | Reload the original config and recreate the container in its terminal |
 | `herdr-box stop` | Ask the current project’s Herdr server to shut down |
 | `herdr-box restart --all` | Restart all managed sessions for this user |
@@ -185,6 +203,8 @@ Use a second host terminal for session management. Save agent work before stoppi
 | `herdr-box update codex` | Refresh one agent in the local image. Also accepts `opencode`, `pi` and `dsh` |
 | `herdr-box update --all` | Refresh all eligible agent packages in the selected image |
 | `herdr-box build` | Build the image using Podman’s layer cache. Profile setup runs on launch |
+
+Use `herdr-box doctor -v` to check clipboard tool selection and DNS errors. Use `herdr-box build -v` or `herdr-box update --all -v` to stream build output to stderr. During a session, use `herdr-box logs` in a second terminal to keep the Herdr interface clear. Review logs before sharing them. Custom scripts can print sensitive data.
 
 For session management without `--all`, the current directory and selected profile identify the session. Pass the same `--config` if you use a custom profile. A second launch of the same pair is blocked. Different projects can run concurrently.
 
@@ -248,6 +268,8 @@ packages = [
 In the setup wizard, **keep** leaves the package list unchanged. **full** adds missing packages from the list above. **minimal** removes those names and keeps other custom packages. Choose **full** for the optional Zsh and Neovim recipes.
 
 For plain Zsh, set `shell = "zsh"` above `[install]` to install Zsh and select it through `SHELL`. An explicit Herdr `default_shell` takes precedence. Keep `command = ["herdr"]` to start the multiplexer.
+
+New containers use `C.UTF-8` for Bash, Zsh and Herdr. If Cyrillic input appears as `<ffffffff>` in an older pane, run `export LANG=C.UTF-8 LC_CTYPE=C.UTF-8` there. Verify with `locale charmap`, which should print `UTF-8`. Relaunch with the updated launcher for a permanent fix. Existing images work without a rebuild.
 
 Choose where to install a tool based on what its installer needs. The launcher runs these stages in order.
 
@@ -458,13 +480,23 @@ direct_allow = ["git.internal.example:22", "192.168.10.8:443", "[fd00::8]:443"]
 
 ## Clipboard
 
-Interactive X11 sessions use a separate Xvfb display inside the container. Text and PNG transfers are limited to 16 MiB. Without a terminal, `DISPLAY`, or the required X11 clipboard tools, the bridge is disabled; missing tools produce a warning and the session still starts.
+The launcher uses tmux and selects the first available host clipboard tool. The container keeps its own Xvfb display and xclip. Host display sockets stay outside the container. Each transfer is limited to 16 MiB.
+
+| Desktop | Host tools | Formats |
+| --- | --- | --- |
+| Wayland | `wl-clipboard` (wl-copy and wl-paste) | UTF-8 text and PNG |
+| X11 or XWayland | `xclip` | UTF-8 text and PNG |
+| X11 without xclip | `xsel` | UTF-8 text |
+
+X11 also uses Python Xlib for shared mode and Super shortcuts in VTE terminals. Install missing tools with `herdr-box doctor --fix`. If an earlier install set `clipboard = "off"`, change it to `"manual"` or `"shared"` in the host config. Without an interactive terminal or display, the session starts with the bridge disabled.
 
 | Mode | Behavior |
 | --- | --- |
 | `manual` (default) | Select text in Herdr, then press **Alt+C** to copy to the host. **Alt+V** pastes into the active pane. **Super+C/V** also work on supported terminals. |
 | `shared` | Synchronize in both directions, starting with the host clipboard. Sync alone does not type into a pane. |
 | `off` | Disable the bridge and its shortcuts |
+
+On Wayland, shared mode uses [wl-paste --watch](https://man.archlinux.org/man/wl-clipboard.1.en). If the compositor lacks data-control support, the launcher tries XWayland and then falls back to manual shortcuts with a warning. The saved mode stays unchanged.
 
 PNG paste sends **Ctrl+V** to the application, which must support image paste. If the desktop intercepts Super, use Alt.
 
@@ -473,7 +505,7 @@ PNG paste sends **Ctrl+V** to the application, which must support image paste. I
 
 ## Tests
 
-Run from a checkout. Integration tests need a working rootless Podman setup and sing-box on `PATH`. The clipboard test also requires Xvfb on the host and uses a separate display.
+Run from a checkout. Integration tests need a working rootless Podman setup and sing-box on `PATH`. Clipboard tests use synthetic data on an isolated Xvfb display or a headless Sway compositor. Install the matching host tools first.
 
 ```sh
 python3 -B -m unittest discover -s tests
@@ -481,6 +513,7 @@ unshare -Urn python3 tests/gateway.py "$(command -v sing-box)"
 unshare -Urn python3 tests/tunnel.py "$(command -v sing-box)"
 python3 tests/podman.py
 python3 tests/clipboard.py
+python3 tests/clipboard.py --wayland
 python3 tests/control.py
 # Tests offline activation, then concurrent sessions. Pass a host tunnel IPv4 to override the runtime proxy.
 python3 tests/extensions.py

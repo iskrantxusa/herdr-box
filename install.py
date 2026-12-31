@@ -112,10 +112,10 @@ def wizard(path, clipboard):
     if clipboard:
         print("  Shared clipboard lets every agent read and replace host clipboard contents.", file=sys.stderr)
         updates["clipboard"] = choice("Clipboard", ("off", "manual", "shared"), current["clipboard"])
-    elif current["clipboard"] != "off" and confirm("X11 tools missing. Disable clipboard integration?"):
+    elif current["clipboard"] != "off" and confirm("Clipboard tools missing. Disable clipboard integration?"):
         updates["clipboard"] = "off"
     else:
-        print("  Skipping clipboard setup. X11 tools are missing.", file=sys.stderr)
+        print("  Skipping clipboard setup. Clipboard tools are missing.", file=sys.stderr)
     updates["shell"] = choice("Pane shell", ("bash", "zsh"), current["shell"])
     standard = tomllib.loads(initial_config([]))["packages"]
     packages = current.get("packages", [])

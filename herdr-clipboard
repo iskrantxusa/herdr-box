@@ -1,12 +1,11 @@
 #!/usr/bin/python3 -I
-"""Host-side X11 clipboard bridge. The guest has its own Xvfb display."""
+"""Host-side Wayland/X11 clipboard bridge. The guest has its own Xvfb display."""
 import hashlib
-import importlib.util
 import os
 from pathlib import Path
+import runpy
 import select
 import selectors
-import shutil
 import signal
 import subprocess as sp
 import sys
@@ -56,8 +55,7 @@ while True:
 """
 
 
-def read_target(prefix, target, limit):
-    cmd = [*prefix, "xclip", "-selection", "clipboard", "-out", "-target", target]
+def read_target(cmd, limit):
     with sp.Popen(cmd, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL) as reader:
         try:
             # Bound data before it enters the host Python process.
@@ -73,17 +71,41 @@ def read_target(prefix, target, limit):
 
 
 def read_clip(prefix):
-    targets = (read_target(prefix, "TARGETS", 65536) or b"").splitlines()
+    backend = "xclip" if prefix else os.environ.get("HERDR_CLIP_BACKEND", "xclip")
+    if backend == "xsel":
+        data = read_target(["xsel", "--clipboard", "--output"], LIMIT)
+        return ("UTF8_STRING", data) if data else None
+    if backend == "wl-clipboard":
+        types = ["wl-paste", "--list-types"]
+        read = ["wl-paste", "--no-newline", "--type"]
+    else:
+        read = [*prefix, "xclip", "-selection", "clipboard", "-out", "-target"]
+        types = [*read, "TARGETS"]
+    targets = (read_target(types, 65536) or b"").splitlines()
     for mime in MIMES:
-        if mime.encode() in targets:
-            data = read_target(prefix, mime, LIMIT)
+        for target in targets:
+            if target.lower() != mime.lower().encode():
+                continue
+            data = read_target([*read, target.decode("ascii")], LIMIT)
             if data is not None:
-                return mime, data
+                return ("image/png" if mime == "image/png" else "UTF8_STRING"), data
     return None
 
 
 def write_clip(prefix, clip):
     mime, data = clip
+    backend = "xclip" if prefix else os.environ.get("HERDR_CLIP_BACKEND", "xclip")
+    if backend == "wl-clipboard":
+        target = "image/png" if mime == "image/png" else "text/plain;charset=utf-8"
+        sp.run(["wl-copy", "--type", target], input=data, timeout=8, check=True,
+               stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        return
+    if backend == "xsel":
+        if mime == "image/png":
+            raise ValueError("xsel поддерживает только текст. Для PNG установите xclip")
+        sp.run(["xsel", "--clipboard", "--input"], input=data, timeout=8, check=True,
+               stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        return
     # xclip forks a selection owner. Close its inherited Podman output streams.
     sp.run([*prefix, "sh", "-ec",
             'exec xclip -silent -in -selection clipboard -target "$1" >/dev/null 2>&1',
@@ -171,25 +193,27 @@ def mirror(name):
 
     try:
         with selectors.DefaultSelector() as events:
+            ready = set()
             for i, prefix in enumerate(sides):
+                if not prefix and os.environ["HERDR_CLIP_BACKEND"] == "wl-clipboard":
+                    events.register(sys.stdin, selectors.EVENT_READ, i)
+                    ready.add(i)
+                    continue
                 proc = sp.Popen([*prefix, "/usr/bin/python3", "-Ic", WATCH],
                                 stdin=sp.DEVNULL, stdout=sp.PIPE)
                 watchers.append(proc)
                 events.register(proc.stdout, selectors.EVENT_READ, i)
-            ready = set()
             while True:
                 for key, _ in events.select():
                     changes = os.read(key.fd, 4096)
                     if not changes:
-                        raise RuntimeError("Наблюдатель буфера X11 завершился")
+                        raise RuntimeError("Синхронизация буфера остановлена. Доступны горячие клавиши")
                     if b"R" in changes:
                         ready.add(key.data)
-                        if len(ready) == 2:
-                            transfer(0)
-                    if b"C" in changes and len(ready) == 2:
+                    if len(ready) == 2:
                         try:
-                            transfer(key.data)
-                        except (ValueError, sp.SubprocessError) as err:
+                            transfer(0 if b"R" in changes else key.data)
+                        except (OSError, ValueError, sp.SubprocessError) as err:
                             print(f"herdr-box: {err}", file=sys.stderr)
     finally:
         for proc in watchers:
@@ -197,25 +221,28 @@ def mirror(name):
             proc.wait()
 
 
+def watch_wayland(log):
+    # Only notifications cross this pipe. Read the selected MIME type with the same limit as X11.
+    proc = sp.Popen(["wl-paste", "--watch", "printf", "C"], stdin=sp.DEVNULL,
+                    stdout=sp.PIPE, stderr=log)
+    try:
+        proc.wait(timeout=.3)
+    except sp.TimeoutExpired:
+        return proc
+    proc.stdout.close()
+    return None
+
+
 def missing(mode):
-    missing = [program for program in ("tmux", "xclip") if not shutil.which(program)]
-    if mode == "shared" or (os.environ.get("VTE_VERSION") and "TMUX" not in os.environ):
-        if importlib.util.find_spec("Xlib") is None:
-            missing.append("python3-xlib")
-    return missing
+    # Running launchers from before the update reload this helper on restart.
+    host = runpy.run_path(str(Path(__file__).resolve().with_name("herdr-host")))
+    return host["clipboard_tools"](mode)[1]
 
 
-def session(directory, name, mode, command):
-    absent = missing(mode)
-    if absent:
-        raise ValueError(f"Для буфера X11 требуется {absent[0]}")
-    vte = bool(os.environ.get("VTE_VERSION")) and "TMUX" not in os.environ
-    if mode == "shared" or vte:
-        try:
-            from Xlib import display
-        except ImportError:
-            raise ValueError("Для буфера X11 требуется python3-xlib") from None
-        display.Display().close()
+def session(directory, name, mode, command, backend=None, verbose=False):
+    host = runpy.run_path(str(Path(__file__).resolve().with_name("herdr-host")))
+    if backend is None:
+        backend, _ = host["clipboard_tools"](mode)
     sp.run([*PODMAN, "-d", name, "Xvfb", ":77", "-nolisten", "tcp", "-noreset",
             "-screen", "0", "640x480x24"], check=True, stdout=sp.DEVNULL)
     for _ in range(40):
@@ -228,35 +255,60 @@ def session(directory, name, mode, command):
 
     helper = str(Path(__file__).resolve())
     socket = str(directory / "tmux.sock")
-    tmux = ["tmux", "-S", socket]
+    tmux = ["tmux", "-u", "-S", socket]
     env = dict(os.environ, HERDR_CLIP_HELPER=helper, HERDR_CLIP_NAME=name,
-               HERDR_CLIP_SOCKET=socket, HERDR_CLIP_STATUS=str(directory / "status"))
+               HERDR_CLIP_SOCKET=socket, HERDR_CLIP_STATUS=str(directory / "status"),
+               HERDR_CLIP_LOG=str(directory / "gateway.log"))
     env.pop("TMUX", None)
     bindings = [f"""bind -n {key} run-shell 'exec "$HERDR_CLIP_HELPER" {action}'"""
                 for action, keys in BINDINGS.items() for key in keys]
     conf = directory / "tmux.conf"
-    conf.write_text(TMUX_CONFIG + (VTE_FOCUS if vte else "") + "\n".join(bindings) + "\n")
     workers = []
     focus = None
+    log = open(env["HERDR_CLIP_LOG"], "ab")
     try:
+        watcher = None
+        if mode == "shared" and backend == "wl-clipboard":
+            watcher = watch_wayland(log)
+            if watcher:
+                workers.append(watcher)
+            else:
+                fallback, missing = host["clipboard_tools"](mode, x11_only=True)
+                if fallback and not missing:
+                    backend = fallback
+                    print(f"herdr-box: wl-paste --watch недоступен, использую XWayland ({backend})", file=sys.stderr)
+                else:
+                    mode = "manual"
+                    print("herdr-box: wl-paste --watch недоступен, только Alt+C и Alt+V", file=sys.stderr)
+        if backend == "xsel":
+            print("herdr-box: xsel поддерживает только текст. Для PNG установите xclip", file=sys.stderr)
+        if verbose:
+            print(f"herdr-box: clipboard={mode}, {backend}, Xvfb :77", file=sys.stderr)
+        env["HERDR_CLIP_BACKEND"] = backend
+        vte = backend != "wl-clipboard" and os.environ.get("VTE_VERSION") and "TMUX" not in os.environ
+        conf.write_text(TMUX_CONFIG + (VTE_FOCUS if vte else "") + "\n".join(bindings) + "\n")
         if vte:
             env["HERDR_CLIP_FOCUS"] = str(directory / "focus")
             os.mkfifo(env["HERDR_CLIP_FOCUS"], 0o600)
             focus = os.open(env["HERDR_CLIP_FOCUS"], os.O_RDWR | os.O_NONBLOCK)
             with open(env["HERDR_CLIP_FOCUS"], "rb") as reader:
-                workers.append(sp.Popen([helper, "vte"], stdin=reader, env=env))
+                workers.append(sp.Popen([helper, "vte"], stdin=reader, env=env, stderr=log))
         if mode == "shared":
-            workers.append(sp.Popen([helper, "mirror"], env=env))
+            workers.append(sp.Popen([helper, "mirror"], env=env, stderr=log,
+                                    stdin=watcher.stdout if watcher else sp.DEVNULL))
+            if watcher:
+                watcher.stdout.close()
         rc = sp.run([*tmux, "-f", str(conf), "new-session", "--", "/bin/sh", "-c",
                      '"$@"; rc=$?; echo "$rc" > "$HERDR_CLIP_STATUS"; exit "$rc"',
                      "herdr-box", *command], env=env).returncode
         status = directory / "status"
         return int(status.read_text()) if status.exists() else rc
     finally:
+        log.close()
         sp.run([*tmux, "kill-server"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
         if focus is not None:
             os.close(focus)
-        for worker in workers:
+        for worker in reversed(workers):
             worker.terminate()
             worker.wait()
 
@@ -276,5 +328,8 @@ if __name__ == "__main__":
         elif action in BINDINGS:
             shortcut(action, name, tmux)
     except (OSError, RuntimeError, ValueError, sp.SubprocessError) as err:
+        if "HERDR_CLIP_LOG" in os.environ:
+            with open(os.environ["HERDR_CLIP_LOG"], "a") as log:
+                print(f"herdr-box: {err}", file=log)
         sp.run([*tmux, "display-message", f"herdr-box: {err}"], stderr=sp.DEVNULL)
         sys.exit(1)
